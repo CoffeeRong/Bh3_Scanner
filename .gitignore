@@ -1,0 +1,27 @@
+# Build outputs
+build/
+build-*/
+build-package-*/
+Bh3_Scanner-*/
+*.zip
+
+# Visual Studio / CMake user files
+.vs/
+out/
+CMakeUserPresets.json
+*.user
+*.suo
+
+# Runtime noise
+debug.log
+
+# Local account vault (DPAPI-encrypted real account data) - never publish
+vault/
+
+# Local workspace categories (artifacts, releases, drafts - never publish)
+releases/
+builds/
+temp/
+
+# Local drafts (not part of a release)
+docs/DESIGN_V05.md
