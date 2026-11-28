@@ -61,7 +61,7 @@ int main(int argc, char** argv) {
     QApplication::setOrganizationName(QStringLiteral("Bh3_Scanner"));
     QApplication::setOrganizationDomain(QStringLiteral("bh3-scanner.local"));
     QApplication::setApplicationName(QStringLiteral("Bh3_Scanner"));
-    QApplication::setApplicationVersion(QStringLiteral("0.5.0"));
+    QApplication::setApplicationVersion(QStringLiteral("0.5.1"));
 
     QApplication app(argc, argv);
     if (auto* fusion = QStyleFactory::create(QStringLiteral("Fusion"))) {

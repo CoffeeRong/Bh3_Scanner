@@ -141,6 +141,9 @@ private:
     QTimer* autoConfirmTimer_ = nullptr;
     int autoConfirmLeftMs_ = 0;
     bool autoConfirmRun_ = false; // the in-flight login was started automatically
+    // Set when a successful login scheduled the automatic exit; closeEvent uses
+    // it only to write the correct reason to the activity log.
+    bool autoExitPending_ = false;
     std::optional<scanner::QrPayload> pendingQr_;
     std::optional<scanner::account::Account> pendingAccount_;
 
@@ -171,6 +174,7 @@ private:
     QCheckBox* autoDetectSettingBox_ = nullptr;
     QCheckBox* autoConfirmBox_ = nullptr;
     QSpinBox* autoConfirmDelay_ = nullptr;
+    QCheckBox* autoExitBox_ = nullptr;
     QCheckBox* trayBox_ = nullptr;
     QLineEdit* processEdit_ = nullptr;
     // B 服登录数据（M3）：社区数据源开关 + 手动版本/oa_token/dispatch 兜底。

@@ -85,6 +85,7 @@ bh3_test(ticket_cache_tests)
 bh3_test(auto_confirm_tests)
 bh3_test(shutdown_tests)
 bh3_test(session_auto_tests)
+bh3_test(auto_exit_tests)
 
 # CNG（bcrypt）签名底座：header-only 实现，测试目标自行链接 bcrypt。
 bh3_test(bilibili_sign_tests)

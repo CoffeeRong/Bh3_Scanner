@@ -11,6 +11,7 @@
 #include "capture/scanner.hpp"
 #include "flow/login_flow.hpp"
 #include "qr_parser.hpp"
+#include "scan/auto_exit.hpp"
 
 #include <QAbstractButton>
 #include <QApplication>
@@ -214,8 +215,15 @@ MainWindow::MainWindow(const std::string& dataDir, const std::string& dataWarnin
         log(QStringLiteral("账号库：") + displayPath(vaultPath.wstring()));
     }
     log(QStringLiteral("Bh3_Scanner 已启动"));
-    if (settings.value(QStringLiteral("scan/auto_start"), false).toBool() && currentAccount()) {
-        QTimer::singleShot(400, this, &MainWindow::startScan);
+    if (settings.value(QStringLiteral("scan/auto_start"), false).toBool()) {
+        if (currentAccount()) {
+            QTimer::singleShot(400, this, &MainWindow::startScan);
+        } else {
+            // A silent no-op is the worst outcome for the unattended flow: the
+            // user believes the program will scan, but no account exists yet.
+            log(QStringLiteral(
+                "已开启「启动程序后自动开始扫描」，但当前没有账号，未启动扫描。"));
+        }
     }
 }
 
@@ -277,7 +285,7 @@ void MainWindow::buildUi() {
     connect(nav_, &QButtonGroup::idClicked, this, &MainWindow::setPage);
 
     side->addStretch();
-    auto* version = new QLabel(QStringLiteral("v0.5.0 · GPL-3.0"), sidebar);
+    auto* version = new QLabel(QStringLiteral("v0.5.1 · GPL-3.0"), sidebar);
     version->setObjectName(QStringLiteral("Muted"));
     side->addWidget(version);
     layout->addWidget(sidebar);
@@ -615,6 +623,26 @@ QWidget* MainWindow::buildSettingsPage() {
     autoConfirmHelp->setWordWrap(true);
     scanLayout->addWidget(autoConfirmHelp);
 
+    // 显式开关：只影响“登录成功之后”，不改变扫码/确认路径；失败必须留在
+    // 程序里继续等下一张码，因此文案与判定都只看成功这一条件。
+    autoExitBox_ = new QCheckBox(
+        QStringLiteral("登录成功后自动退出程序（手动与自动确认均适用）"), scanCard);
+    autoExitBox_->setChecked(
+        settings.value(QStringLiteral("scan/auto_exit_after_login"), false).toBool());
+    connect(autoExitBox_, &QCheckBox::toggled, this, [this](bool on) {
+        QSettings().setValue(QStringLiteral("scan/auto_exit_after_login"), on);
+        log(QStringLiteral("自动退出设置已保存：%1。")
+                .arg(on ? QStringLiteral("开启") : QStringLiteral("关闭")));
+    });
+    scanLayout->addWidget(autoExitBox_);
+    auto* autoExitHelp = new QLabel(
+        QStringLiteral("任何一次登录成功都会在约 1 秒后退出程序；登录失败会继续扫描。"
+                       "与「启动程序后自动开始扫描」「自动确认」同时开启即为无人值守登录。"),
+        scanCard);
+    autoExitHelp->setObjectName(QStringLiteral("Muted"));
+    autoExitHelp->setWordWrap(true);
+    scanLayout->addWidget(autoExitHelp);
+
     auto* processRow = new QHBoxLayout();
     processRow->addWidget(new QLabel(QStringLiteral("游戏进程名"), scanCard));
     processEdit_ = new QLineEdit(processNameFromSettings(), scanCard);
@@ -778,7 +806,7 @@ QWidget* MainWindow::buildSettingsPage() {
     dataLayout->addWidget(dataDirLabel);
 
     auto* about = new QLabel(
-        QStringLiteral("Bh3_Scanner v0.5.0 · GPL-3.0\n"
+        QStringLiteral("Bh3_Scanner v0.5.1 · GPL-3.0\n"
                        "登录协议由账号凭据直接完成；程序不会记录密码、令牌或完整二维码。\n"
                        "支持官服（米游社扫码）与 B服（B 站账号）两类账号。"),
         page);
@@ -797,6 +825,7 @@ void MainWindow::applySettings() {
         const QSignalBlocker b2(autoDetectSettingBox_);
         const QSignalBlocker b3(autoConfirmBox_);
         const QSignalBlocker b4(autoConfirmDelay_);
+        const QSignalBlocker b7(autoExitBox_);
         autoStartBox_->setChecked(settings.value(QStringLiteral("scan/auto_start"), false).toBool());
         autoDetectSettingBox_->setChecked(
             settings.value(QStringLiteral("scan/auto_detect"), true).toBool());
@@ -804,6 +833,8 @@ void MainWindow::applySettings() {
             settings.value(QStringLiteral("scan/auto_confirm"), false).toBool());
         autoConfirmDelay_->setValue(
             settings.value(QStringLiteral("scan/auto_confirm_delay"), 5).toInt());
+        autoExitBox_->setChecked(
+            settings.value(QStringLiteral("scan/auto_exit_after_login"), false).toBool());
         // B 服登录数据：与设置页控件保持同步（blob 可能被手工编辑过）。
         const QSignalBlocker b5(biliCommunityBox_);
         const QSignalBlocker b6(biliManualBox_);
@@ -1441,6 +1472,12 @@ void MainWindow::runLogin(const scanner::QrPayload& qr,
 void MainWindow::finishLogin(std::uint64_t generation, bool ok, const QString& message) {
     if (shuttingDown_) return;
     if (session_.snapshot().generation != generation) return;
+    // Read the setting at completion time, not at scan start: toggling it while
+    // a login is in flight applies to that login's result. The pure predicate
+    // keeps the "success only, never on failure" rule testable.
+    const bool autoExit = scanner::shouldAutoExitAfterLogin(
+        QSettings().value(QStringLiteral("scan/auto_exit_after_login"), false).toBool(), ok,
+        shuttingDown_);
     // A confirmed ticket is spent; an expired one can never succeed either.
     // Retiring both keeps the game screen (which may still show the old code)
     // from triggering repeated confirmation prompts.
@@ -1472,6 +1509,19 @@ void MainWindow::finishLogin(std::uint64_t generation, bool ok, const QString& m
         notify(QStringLiteral("登录失败"), reason);
     }
     refreshScanPage();
+    if (autoExit) {
+        // A successful login is terminal for this run: do not restart capture
+        // (resumeScanning would log "开始扫描" and start a thread we are about
+        // to join again). Give the user a moment to see the success log, then
+        // close through the normal closeEvent path so geometry is persisted.
+        autoExitPending_ = true;
+        log(QStringLiteral("登录成功，按设置将在 %1 秒后自动退出程序。")
+                .arg(scanner::kAutoExitDelayMs / 1000));
+        QTimer::singleShot(scanner::kAutoExitDelayMs, this, [this] {
+            if (!shuttingDown_) close();
+        });
+        return;
+    }
     QTimer::singleShot(ok ? 600 : 1500, this, [this] { resumeScanning(); });
 }
 
@@ -1577,8 +1627,11 @@ void MainWindow::selectAccount(const std::string& id) {
 
 void MainWindow::closeEvent(QCloseEvent* event) {
     // Closing always exits: the tray fallback is disabled (see buildSettingsPage)
-    // because security software blocks its icon registration.
-    log(QStringLiteral("关闭窗口：退出进程（托盘功能已禁用：安全软件拦截托盘注册）。"));
+    // because security software blocks its icon registration. A scheduled
+    // auto-exit uses this same path so capture is joined and geometry is saved.
+    log(autoExitPending_
+            ? QStringLiteral("登录成功，按设置自动退出程序。")
+            : QStringLiteral("关闭窗口：退出进程（托盘功能已禁用：安全软件拦截托盘注册）。"));
     shuttingDown_ = true;
     stopScan();
     if (tray_) tray_->hide();

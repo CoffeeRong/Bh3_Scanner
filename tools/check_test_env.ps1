@@ -58,7 +58,7 @@ Section 'per-test (bypassing ctest)'
 $tests = @(
     'core_tests', 'parser_tests', 'decode_age_tests', 'mock_flow_tests',
     'integration_ports_tests', 'ticket_cache_tests', 'auto_confirm_tests',
-    'shutdown_tests', 'session_auto_tests', 'protocol_tests', 'dpapi_tests',
+    'shutdown_tests', 'session_auto_tests', 'auto_exit_tests', 'protocol_tests', 'dpapi_tests',
     'vault_tests', 'qr_test', 'vision_tests'
 )
 foreach ($name in $tests) {
