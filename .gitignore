@@ -22,6 +22,13 @@ vault/
 releases/
 builds/
 temp/
+drafts/
 
-# Local drafts (not part of a release)
-docs/DESIGN_V05.md
+# Vault migration archive (kept outside repo tracking)
+vault_migrated_*/
+
+# Portable runtime data dir (settings, logs, account vault, bili cache)
+data/
+
+# ctest run artifacts (created in the cwd when ctest runs without --test-dir)
+Testing/

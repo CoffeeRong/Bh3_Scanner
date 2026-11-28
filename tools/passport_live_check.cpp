@@ -31,6 +31,31 @@ std::string maskTicket(const std::string& ticket) {
     return ticket.size() > 8 ? ticket.substr(0, 8) + "…" : ticket;
 }
 
+// 响应体字段级打码（整改 §9.1 #8）：把 "ticket":"…"/"token":"…" 这类值截断成
+// 前 4 个字符，其余敏感键整体隐藏。只保留结构与长度，足以判断协议形状。
+std::string redactBody(const std::string& body) {
+    static constexpr const char* kKeys[] = {"ticket", "token", "stoken", "mid", "aid",
+                                            "uid",    "access_key", "refresh_token"};
+    std::string out = body;
+    for (const char* key : kKeys) {
+        const std::string needle = std::string("\"") + key + "\":\"";
+        std::size_t pos = 0;
+        while ((pos = out.find(needle, pos)) != std::string::npos) {
+            const std::size_t valueBegin = pos + needle.size();
+            const std::size_t valueEnd = out.find('"', valueBegin);
+            if (valueEnd == std::string::npos) break;
+            const std::size_t length = valueEnd - valueBegin;
+            const std::string masked =
+                length > 4 ? out.substr(valueBegin, 4) + "…(共" + std::to_string(length) + "位)"
+                           : "…";
+            out.replace(valueBegin, length, masked);
+            pos = valueBegin + masked.size();
+        }
+    }
+    // 只打印前 400 字符：与旧行为保持一致，避免刷屏。
+    return out.substr(0, 400);
+}
+
 scanner::net::Request passportRequest(const std::string& url, const std::string& body,
                                       const std::string& device) {
     scanner::net::Request request;
@@ -59,8 +84,10 @@ int main() {
 
     std::printf("== A. 原始请求 ==\n");
     const auto created = transport.send(passportRequest(kCreate, {}, device));
+    // 整改 §9.1 #8：响应体含完整 ticket（确认后还含 stoken），必须字段级打码
+    // 才能打印——这个工具的输出常被贴到聊天里求助。
     std::printf("create HTTP %d\n  body: %s\n\n", created.status,
-                created.body.substr(0, 400).c_str());
+                redactBody(created.body).c_str());
 
     std::string ticket;
     {
@@ -86,7 +113,7 @@ int main() {
         const auto response = transport.send(
             passportRequest(kQuery, "{\"ticket\":\"" + ticket + "\"}", device));
         std::printf("query #%d (t=%.1fs) HTTP %d\n  body: %s\n\n", i,
-                    i * 1.5, response.status, response.body.substr(0, 400).c_str());
+                    i * 1.5, response.status, redactBody(response.body).c_str());
     }
 
     std::printf("== B. Client 封装层判定 ==\n");

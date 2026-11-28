@@ -39,6 +39,13 @@ QPushButton#NavButton:hover { background: #f3f6fc; }
 QPushButton#NavButton:checked { background: #e9f0ff; color: #1d4ed8; font-weight: 600; }
 QPushButton#Link { border: none; background: transparent; color: #2f6bff; padding: 0; }
 QPushButton#Link:hover { text-decoration: underline; }
+/* 渠道标签（添加账号对话框内的官服/B服切换） */
+QPushButton#TabButton { border: none; border-bottom: 2px solid transparent;
+                        background: transparent; padding: 8px 20px 9px 20px;
+                        color: #5b6577; font-size: 14px; font-weight: 500; }
+QPushButton#TabButton:hover { color: #1f2937; }
+QPushButton#TabButton:checked { color: #1d4ed8; font-weight: 600;
+                                border-bottom: 2px solid #2f6bff; }
 QLineEdit { background: #ffffff; border: 1px solid #d7dfec; border-radius: 8px;
             padding: 7px 10px; selection-background-color: #2f6bff; }
 QLineEdit:focus { border-color: #2f6bff; }

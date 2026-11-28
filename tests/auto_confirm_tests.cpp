@@ -29,9 +29,9 @@ int main() {
     assert(policy.enabled());
     assert(policy.delayMs() == 5000);
 
-    // Channel gate comes before anything else that could allow confirmation.
+    // 渠道中立（D-2）：B 服账号与官服账号走同一策略，都能自动确认。
     assert(policy.evaluate(qr, bilibili, cache.isSuppressed(qr.ticket), 100) ==
-           AutoConfirmDecision::NotOfficialChannel);
+           AutoConfirmDecision::Allow);
     assert(policy.evaluate(qr, official, cache.isSuppressed(qr.ticket), 100) ==
            AutoConfirmDecision::Allow);
 
@@ -84,9 +84,9 @@ int main() {
 
     // Every decision has user-visible wording.
     for (auto decision : {AutoConfirmDecision::Allow, AutoConfirmDecision::Disabled,
-                          AutoConfirmDecision::NotOfficialChannel, AutoConfirmDecision::LimitReached,
-                          AutoConfirmDecision::Suppressed, AutoConfirmDecision::NotFresh,
-                          AutoConfirmDecision::WrongGame, AutoConfirmDecision::Expired}) {
+                          AutoConfirmDecision::LimitReached, AutoConfirmDecision::Suppressed,
+                          AutoConfirmDecision::NotFresh, AutoConfirmDecision::WrongGame,
+                          AutoConfirmDecision::Expired}) {
         const char* label = decisionLabel(decision);
         assert(label != nullptr && std::strlen(label) > 0);
     }

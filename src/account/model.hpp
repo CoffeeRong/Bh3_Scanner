@@ -25,11 +25,17 @@ inline const char* gameLabel(Game game) {
 struct Account {
     std::string id;       // random UUID, stable across edits
     std::string uid;      // miHoYo account id, personal data
-    std::string mid;      // stoken companion id
-    std::string stoken;   // secret, only ever stored DPAPI-encrypted
+    std::string mid;      // stoken companion id (official only)
+    std::string stoken;   // secret, only ever stored DPAPI-encrypted (official only)
     std::string nickname; // optional display name
     std::string note;     // optional user note
     Channel channel = Channel::Official;
+    // B 服扩展（官服账号恒为空，设计 §4.1）：access_key 是唯一长期凭据；
+    // combo 会话凭据不落盘（D-3），这里只缓存非敏感的 open_id/combo_id。
+    std::string accessKey;       // secret, only ever stored DPAPI-encrypted (bilibili only)
+    std::string openIdCache;     // non-sensitive cache, may be empty
+    std::string comboIdCache;    // non-sensitive cache, may be empty
+    std::int64_t verifiedAt = 0; // 上次 verify 成功时间（诊断用，非安全判断）
     std::int64_t createdAt = 0;
     std::int64_t lastLoginAt = 0;
 

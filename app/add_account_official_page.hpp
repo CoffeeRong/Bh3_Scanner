@@ -3,7 +3,7 @@
 #include "flow/add_account.hpp"
 #include "mihoyo/client.hpp"
 
-#include <QDialog>
+#include <QWidget>
 
 #include <atomic>
 #include <cstdint>
@@ -14,15 +14,24 @@ class QLabel;
 class QPushButton;
 class QTimer;
 
-class AddAccountDialog final : public QDialog {
+// 添加账号·官服页（米游社 App 扫码）。作为 AddAccountSheet 的一页嵌入，
+// 不再是独立对话框：完成/取消通过信号交给 sheet 决定关闭。
+class AddAccountPage final : public QWidget {
+    Q_OBJECT
 public:
-    explicit AddAccountDialog(scanner::mihoyo::Client& client, QWidget* parent = nullptr);
-    ~AddAccountDialog() override;
+    explicit AddAccountPage(std::shared_ptr<scanner::mihoyo::Client> client,
+                            QWidget* parent = nullptr);
+    ~AddAccountPage() override;
 
     std::optional<scanner::account::Account> account() const { return account_; }
 
-protected:
-    void reject() override;
+    // 进入/离开页面：进入时开始取码（懒启动），离开时取消在途会话。
+    void activate();
+    void deactivate();
+
+signals:
+    void completed();
+    void cancelled();
 
 private:
     void buildUi();
@@ -31,7 +40,7 @@ private:
     void fail(const QString& message);
     void updateCountdown();
 
-    scanner::mihoyo::Client& client_;
+    std::shared_ptr<scanner::mihoyo::Client> client_;
     std::shared_ptr<std::atomic_bool> cancel_;
     std::optional<scanner::account::Account> account_;
     QLabel* qr_ = nullptr;

@@ -47,9 +47,69 @@ foreach ($dll in @('Qt6Core.dll', 'Qt6Widgets.dll')) {
 New-Item -ItemType Directory -Path $package | Out-Null
 Copy-Item -LiteralPath $app -Destination $package
 Get-ChildItem -LiteralPath $bin -Filter '*.dll' -File | Copy-Item -Destination $package
-foreach ($name in @('platforms', 'imageformats', 'styles', 'iconengines', 'networkinformation', 'tls', 'ScanModel', 'fixtures')) {
+# Qt 插件目录只收 *.dll：vcpkg 的插件目录带 .pdb 调试符号，不是运行库。
+$qtPluginDirs = @('platforms', 'imageformats', 'styles', 'iconengines', 'networkinformation', 'tls')
+foreach ($name in $qtPluginDirs) {
     $dir = Join-Path $bin $name
-    if (Test-Path -LiteralPath $dir) { Copy-Item -LiteralPath $dir -Destination $package -Recurse }
+    if (Test-Path -LiteralPath $dir) {
+        New-Item -ItemType Directory -Path (Join-Path $package $name) -Force | Out-Null
+        Get-ChildItem -LiteralPath $dir -Filter '*.dll' -File | Copy-Item -Destination (Join-Path $package $name)
+    }
+}
+# v0.5.0 打包清单整改：vcpkg app-local 部署只携带 platforms，清单要求 exe 旁具备标准 Qt 插件目录
+# （imageformats/styles/tls 等）。构建输出缺的目录从 vcpkg 同版本 Qt6 插件目录补齐，同样只收 *.dll。
+$qtPlugins = Join-Path $install 'Qt6\plugins'
+foreach ($name in $qtPluginDirs) {
+    $srcDir = Join-Path $qtPlugins $name
+    $dstDir = Join-Path $package $name
+    if ((Test-Path -LiteralPath $srcDir) -and (-not (Test-Path -LiteralPath $dstDir))) {
+        New-Item -ItemType Directory -Path $dstDir | Out-Null
+        Get-ChildItem -LiteralPath $srcDir -Filter '*.dll' -File | Copy-Item -Destination $dstDir
+    }
+}
+# app-local 部署只带主程序的依赖；插件自身引用的第三方运行库要单独带上
+# （imageformats\qjpeg → jpeg62，tls\qopensslbackend → libssl），否则该插件加载失败。
+foreach ($dll in @('jpeg62.dll', 'libssl-3-x64.dll')) {
+    $src = Join-Path $install "bin\$dll"
+    if ((Test-Path -LiteralPath $src) -and (-not (Test-Path -LiteralPath (Join-Path $package $dll)))) {
+        Copy-Item -LiteralPath $src -Destination $package
+    }
+}
+# MSVC x64 运行库（msvcp140 / vcruntime140 / vcruntime140_1）：干净的 Windows 不预装
+# VC++ Redistributable，缺了双击就起不来。从 Visual Studio 官方重分发目录（在微软允许
+# 重分发的清单内）取与本次编译器同版本的一套，随包携带即免装。
+$vsRoots = @()
+$vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+if (Test-Path -LiteralPath $vswhere) {
+    $vsRoots += (& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath) | Where-Object { $_ }
+}
+if ($env:VSINSTALLDIR) { $vsRoots += $env:VSINSTALLDIR }
+if (Test-Path -LiteralPath (Join-Path ${env:ProgramFiles} 'Microsoft Visual Studio')) {
+    $vsRoots += (Get-ChildItem -LiteralPath (Join-Path ${env:ProgramFiles} 'Microsoft Visual Studio') -Directory | ForEach-Object { $_.FullName })
+}
+$redistVersions = @()
+foreach ($vsRoot in ($vsRoots | Select-Object -Unique)) {
+    $redistRoot = Join-Path $vsRoot 'VC\Redist\MSVC'
+    if (Test-Path -LiteralPath $redistRoot) {
+        $redistVersions += Get-ChildItem -LiteralPath $redistRoot -Directory -ErrorAction SilentlyContinue
+    }
+}
+$crtSource = $null
+foreach ($ver in ($redistVersions | Sort-Object Name -Descending)) {
+    $crt = Get-ChildItem -Path (Join-Path $ver.FullName 'x64') -Directory -Filter 'Microsoft.VC*.CRT' -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($crt -and (Test-Path -LiteralPath (Join-Path $crt.FullName 'msvcp140.dll'))) { $crtSource = $crt.FullName; break }
+}
+if ($crtSource) {
+    foreach ($dll in @('msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll', 'concrt140.dll')) {
+        $src = Join-Path $crtSource $dll
+        if ((Test-Path -LiteralPath $src) -and (-not (Test-Path -LiteralPath (Join-Path $package $dll)))) {
+            Copy-Item -LiteralPath $src -Destination $package
+        }
+    }
+    Write-Host "Bundled MSVC runtime from $crtSource"
+}
+else {
+    Write-Warning 'MSVC redistributable not found; package relies on the system VC++ Redistributable.'
 }
 foreach ($name in @('ScanModel', 'fixtures')) {
     $dir = Join-Path $bin $name

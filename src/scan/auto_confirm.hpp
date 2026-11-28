@@ -16,10 +16,11 @@ struct AutoConfirmSettings {
     int maxPerSession = 3;    // clamped to [1, 10]
 };
 
+// 自动确认面向整个扫码器：渠道不是判定维度（D-2 决策）。官服与 B 服账号走同一策略，
+// 渠道错配只能在确认层由服务器拒绝暴露——因此"失败即降级"是这里最重要的护栏。
 enum class AutoConfirmDecision {
     Allow,
     Disabled,
-    NotOfficialChannel,
     LimitReached,
     Suppressed,
     NotFresh,
@@ -31,7 +32,6 @@ inline const char* decisionLabel(AutoConfirmDecision decision) {
     switch (decision) {
         case AutoConfirmDecision::Allow: return "允许自动确认";
         case AutoConfirmDecision::Disabled: return "自动确认未启用";
-        case AutoConfirmDecision::NotOfficialChannel: return "仅官服账号可自动确认";
         case AutoConfirmDecision::LimitReached: return "已达本次会话自动登录上限";
         case AutoConfirmDecision::Suppressed: return "该二维码已被取消过，需手动确认";
         case AutoConfirmDecision::NotFresh: return "识别结果不是当前帧";
@@ -62,13 +62,13 @@ public:
 
     // `ticketSuppressed` is the caller's view of TicketCache::isSuppressed: the
     // policy stays free of storage details.
+    // 渠道中立（D-2）：官服与 B 服同策略；账号是否可用于该渠道由登录层判定，
+    // 错配时服务器拒绝 → 失败即降级（onAutoConfirmFailed）。
     AutoConfirmDecision evaluate(const QrPayload& qr, const account::Account& account,
                                  bool ticketSuppressed, std::int64_t now,
                                  bool fresh = true) const {
+        (void)account; // 渠道不再是判定维度，保留参数以免调用方大改
         if (!enabled()) return AutoConfirmDecision::Disabled;
-        if (account.channel != account::Channel::Official) {
-            return AutoConfirmDecision::NotOfficialChannel;
-        }
         if (used_ >= settings_.maxPerSession) return AutoConfirmDecision::LimitReached;
         if (ticketSuppressed) return AutoConfirmDecision::Suppressed;
         if (qr.game != Game::Honkai3) return AutoConfirmDecision::WrongGame;

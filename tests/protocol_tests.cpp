@@ -4,6 +4,8 @@
 #include "account/store.hpp"
 #include "flow/add_account.hpp"
 #include "flow/login_flow.hpp"
+#include "bilibili/client.hpp"
+#include "bilibili/dispatch.hpp"
 #include "mihoyo/client.hpp"
 #include "net/http.hpp"
 #include "net/url.hpp"
@@ -315,6 +317,23 @@ private:
     std::deque<scanner::net::Response> script_;
 };
 
+// 登录流程夹具：GameLogin 按渠道分发后需要两个 client + dispatch 提供者。
+// 测试统一用空缓存路径 + 空选项（官服路径不会触达 dispatch）。
+struct LoginParts {
+    explicit LoginParts(scanner::mihoyo::Client& official, scanner::net::Transport& transport)
+        : bili(transport),
+          dispatch(bili, std::filesystem::path(), scanner::bilibili::DispatchOptions{}),
+          login(official, bili, dispatch) {}
+
+    scanner::bilibili::Client bili;
+    scanner::bilibili::DispatchProvider dispatch;
+    scanner::flow::GameLogin login;
+};
+
+LoginParts fixture(scanner::mihoyo::Client& official, scanner::net::Transport& transport) {
+    return LoginParts(official, transport);
+}
+
 void testGameLogin() {
     const scanner::net::Response ok = jsonResponse(envelope(0, QJsonObject{}));
     const scanner::net::Response scanned = jsonResponse(envelope(
@@ -337,8 +356,12 @@ void testGameLogin() {
     {
         ScriptedTransport transport({scanned, ok, ok});
         scanner::mihoyo::Client client(transport, "device-1");
+        scanner::bilibili::Client biliClient(transport);
+        scanner::bilibili::DispatchProvider dispatchProvider(
+            biliClient, std::filesystem::path(), scanner::bilibili::DispatchOptions{});
         const std::atomic_bool cancel{false};
-        const auto result = scanner::flow::GameLogin(client).run(account, qr, cancel);
+        const auto result =
+            scanner::flow::GameLogin(client, biliClient, dispatchProvider).run(account, qr, cancel);
         CHECK(result.ok());
         CHECK(transport.requests.size() == 3);
         CHECK(transport.requests[0].url.find("/qrcode/scan") != std::string::npos);
@@ -348,14 +371,21 @@ void testGameLogin() {
     }
 
     {
-        // B服 is refused before any request is sent.
+        // B 服账号缺 access_key：参数校验阶段就拒绝，不发任何请求
+        // （0.4.x 的"整个 B 服被拒绝"已由 M3 的渠道分发取代）。
         scanner::account::Account bili = account;
         bili.channel = scanner::account::Channel::Bilibili;
+        bili.stoken.clear();
+        bili.mid.clear();
         ScriptedTransport transport({});
         scanner::mihoyo::Client client(transport, "device-1");
+        scanner::bilibili::Client biliClient(transport);
+        scanner::bilibili::DispatchProvider dispatchProvider(
+            biliClient, std::filesystem::path(), scanner::bilibili::DispatchOptions{});
         const std::atomic_bool cancel{false};
-        const auto result = scanner::flow::GameLogin(client).run(bili, qr, cancel);
-        CHECK(result.code == scanner::flow::LoginResult::Code::UnsupportedChannel);
+        const auto result =
+            scanner::flow::GameLogin(client, biliClient, dispatchProvider).run(bili, qr, cancel);
+        CHECK(result.code == scanner::flow::LoginResult::Code::AccountInvalid);
         CHECK(transport.requests.empty());
     }
 
@@ -364,9 +394,13 @@ void testGameLogin() {
         other.game = scanner::Game::Genshin;
         ScriptedTransport transport({});
         scanner::mihoyo::Client client(transport, "device-1");
+        scanner::bilibili::Client biliClient(transport);
+        scanner::bilibili::DispatchProvider dispatchProvider(
+            biliClient, std::filesystem::path(), scanner::bilibili::DispatchOptions{});
         const std::atomic_bool cancel{false};
-        CHECK(scanner::flow::GameLogin(client).run(account, other, cancel).code ==
-              scanner::flow::LoginResult::Code::WrongGame);
+        CHECK(scanner::flow::GameLogin(client, biliClient, dispatchProvider)
+                  .run(account, other, cancel)
+                  .code == scanner::flow::LoginResult::Code::WrongGame);
         CHECK(transport.requests.empty());
     }
 
@@ -376,7 +410,7 @@ void testGameLogin() {
         ScriptedTransport transport({});
         scanner::mihoyo::Client client(transport, "device-1");
         const std::atomic_bool cancel{false};
-        CHECK(scanner::flow::GameLogin(client).run(account, stale, cancel).code ==
+        CHECK(fixture(client, transport).login.run(account, stale, cancel).code ==
               scanner::flow::LoginResult::Code::Expired);
         CHECK(transport.requests.empty());
     }
@@ -386,7 +420,7 @@ void testGameLogin() {
         ScriptedTransport transport({});
         scanner::mihoyo::Client client(transport, "device-1");
         const std::atomic_bool cancel{true};
-        CHECK(scanner::flow::GameLogin(client).run(account, qr, cancel).code ==
+        CHECK(fixture(client, transport).login.run(account, qr, cancel).code ==
               scanner::flow::LoginResult::Code::Cancelled);
         CHECK(transport.requests.empty());
     }
@@ -396,7 +430,7 @@ void testGameLogin() {
         ScriptedTransport transport({jsonResponse(envelope(1, QJsonObject{}))});
         scanner::mihoyo::Client client(transport, "device-1");
         const std::atomic_bool cancel{false};
-        CHECK(scanner::flow::GameLogin(client).run(account, qr, cancel).code ==
+        CHECK(fixture(client, transport).login.run(account, qr, cancel).code ==
               scanner::flow::LoginResult::Code::ScanRejected);
         CHECK(transport.requests.size() == 1);
     }
@@ -406,7 +440,7 @@ void testGameLogin() {
         ScriptedTransport transport({scanned, ok, jsonResponse(envelope(-106, QJsonObject{}))});
         scanner::mihoyo::Client client(transport, "device-1");
         const std::atomic_bool cancel{false};
-        CHECK(scanner::flow::GameLogin(client).run(account, qr, cancel).code ==
+        CHECK(fixture(client, transport).login.run(account, qr, cancel).code ==
               scanner::flow::LoginResult::Code::Expired);
     }
 }

@@ -12,6 +12,13 @@ option(BUILD_DESKTOP_DIAGNOSTIC "Deprecated alias for BUILD_DESKTOP_APP" OFF)
 
 set(BH3_WIN_DEFS _WIN32_WINNT=0x0A00 WINVER=0x0A00 NOMINMAX WIN32_LEAN_AND_MEAN)
 
+# 源文件全部是 UTF-8 且含中文注释/字面量：统一按 UTF-8 编译。缺这个开关时
+# MSVC 按系统代码页（GBK）解析，中文注释的字节会"吃掉"其后的括号/引号，
+# 表现为莫名的"xxx 未声明"（2026-11-29 在 dxgi_qr_test 目标上踩过）。
+if(MSVC)
+  add_compile_options(/utf-8)
+endif()
+
 find_package(Qt6 CONFIG REQUIRED COMPONENTS Core Network)
 
 # Protocol, storage and login flow. No OpenCV and no Qt Widgets: reusable from
@@ -20,12 +27,18 @@ add_library(scanner_core STATIC
   src/util/random.cpp
   src/net/winhttp.cpp
   src/mihoyo/client.cpp
+  src/bilibili/client.cpp
+  src/bilibili/rsa.cpp
+  src/bilibili/captcha_server.cpp
+  src/bilibili/dispatch.cpp
   src/account/store.cpp
   src/flow/login_flow.cpp
   src/flow/add_account.cpp
+  src/flow/add_account_bili.cpp
 )
 target_include_directories(scanner_core PUBLIC src)
-target_link_libraries(scanner_core PUBLIC Qt6::Core)
+# Network：bilibili/captcha_server（QTcpServer）需要；其余模块仍只用 Core。
+target_link_libraries(scanner_core PUBLIC Qt6::Core Qt6::Network)
 target_link_libraries(scanner_core PRIVATE winhttp crypt32 bcrypt shell32 ole32)
 target_compile_definitions(scanner_core PUBLIC ${BH3_WIN_DEFS})
 target_compile_options(scanner_core PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)
@@ -64,6 +77,8 @@ endfunction()
 bh3_test(core_tests)
 bh3_test(parser_tests)
 bh3_test(decode_age_tests)
+bh3_test(data_dir_tests)
+bh3_test(qr_zone_tests)
 bh3_test(mock_flow_tests)
 bh3_test(integration_ports_tests)
 bh3_test(ticket_cache_tests)
@@ -71,10 +86,51 @@ bh3_test(auto_confirm_tests)
 bh3_test(shutdown_tests)
 bh3_test(session_auto_tests)
 
+# CNG（bcrypt）签名底座：header-only 实现，测试目标自行链接 bcrypt。
+bh3_test(bilibili_sign_tests)
+target_link_libraries(bilibili_sign_tests PRIVATE bcrypt)
+
 add_executable(protocol_tests tests/protocol_tests.cpp)
 target_link_libraries(protocol_tests PRIVATE scanner_core)
 target_compile_definitions(protocol_tests PRIVATE ${BH3_WIN_DEFS})
+target_compile_options(protocol_tests PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)
 add_test(NAME protocol_tests COMMAND protocol_tests)
+
+add_executable(bilibili_protocol_tests tests/bilibili_protocol_tests.cpp)
+target_link_libraries(bilibili_protocol_tests PRIVATE scanner_core)
+target_compile_definitions(bilibili_protocol_tests PRIVATE ${BH3_WIN_DEFS})
+target_compile_options(bilibili_protocol_tests PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)
+add_test(NAME bilibili_protocol_tests COMMAND bilibili_protocol_tests)
+
+add_executable(bilibili_rsa_tests tests/bilibili_rsa_tests.cpp)
+target_link_libraries(bilibili_rsa_tests PRIVATE scanner_core)
+target_compile_definitions(bilibili_rsa_tests PRIVATE ${BH3_WIN_DEFS})
+target_compile_options(bilibili_rsa_tests PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)
+add_test(NAME bilibili_rsa_tests COMMAND bilibili_rsa_tests)
+
+add_executable(bilibili_login_tests tests/bilibili_login_tests.cpp)
+target_link_libraries(bilibili_login_tests PRIVATE scanner_core)
+target_compile_definitions(bilibili_login_tests PRIVATE ${BH3_WIN_DEFS})
+target_compile_options(bilibili_login_tests PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)
+add_test(NAME bilibili_login_tests COMMAND bilibili_login_tests)
+
+add_executable(captcha_server_tests tests/captcha_server_tests.cpp)
+target_link_libraries(captcha_server_tests PRIVATE scanner_core)
+target_compile_definitions(captcha_server_tests PRIVATE ${BH3_WIN_DEFS})
+target_compile_options(captcha_server_tests PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)
+add_test(NAME captcha_server_tests COMMAND captcha_server_tests)
+
+add_executable(dispatch_tests tests/dispatch_tests.cpp)
+target_link_libraries(dispatch_tests PRIVATE scanner_core)
+target_compile_definitions(dispatch_tests PRIVATE ${BH3_WIN_DEFS})
+target_compile_options(dispatch_tests PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)
+add_test(NAME dispatch_tests COMMAND dispatch_tests)
+
+add_executable(bili_login_flow_tests tests/bili_login_flow_tests.cpp)
+target_link_libraries(bili_login_flow_tests PRIVATE scanner_core)
+target_compile_definitions(bili_login_flow_tests PRIVATE ${BH3_WIN_DEFS})
+target_compile_options(bili_login_flow_tests PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)
+add_test(NAME bili_login_flow_tests COMMAND bili_login_flow_tests)
 
 if(WIN32)
   add_executable(dpapi_tests tests/dpapi_tests.cpp)
@@ -88,6 +144,18 @@ if(WIN32)
   target_compile_definitions(vault_tests PRIVATE ${BH3_WIN_DEFS})
   target_link_libraries(vault_tests PRIVATE crypt32 bcrypt)
   add_test(NAME vault_tests COMMAND vault_tests)
+
+  add_executable(store_tests tests/store_tests.cpp)
+  target_link_libraries(store_tests PRIVATE scanner_core)
+  target_compile_definitions(store_tests PRIVATE ${BH3_WIN_DEFS})
+  target_compile_options(store_tests PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)
+  add_test(NAME store_tests COMMAND store_tests)
+
+add_executable(add_account_bili_tests tests/add_account_bili_tests.cpp)
+target_link_libraries(add_account_bili_tests PRIVATE scanner_core)
+target_compile_definitions(add_account_bili_tests PRIVATE ${BH3_WIN_DEFS})
+target_compile_options(add_account_bili_tests PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)
+add_test(NAME add_account_bili_tests COMMAND add_account_bili_tests)
 
   add_executable(capture_test tools/capture_test.cpp)
   target_compile_definitions(capture_test PRIVATE ${BH3_WIN_DEFS})
@@ -105,6 +173,18 @@ if(WIN32)
   add_executable(dxgi_capture_test tools/dxgi_capture_test.cpp)
   target_compile_definitions(dxgi_capture_test PRIVATE ${BH3_WIN_DEFS})
   target_link_libraries(dxgi_capture_test PRIVATE d3d11 dxgi user32)
+
+  # 传输层探活（整改 §9.1 #3）：真实网络请求，无凭据，不进 ctest。
+  add_executable(dispatch_probe tools/dispatch_probe.cpp)
+  target_include_directories(dispatch_probe PRIVATE src)
+  target_link_libraries(dispatch_probe PRIVATE scanner_core)
+  target_compile_definitions(dispatch_probe PRIVATE ${BH3_WIN_DEFS})
+  target_compile_options(dispatch_probe PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)
+  add_executable(transport_live_check tools/transport_live_check.cpp)
+  target_include_directories(transport_live_check PRIVATE src)
+  target_link_libraries(transport_live_check PRIVATE scanner_core)
+  target_compile_definitions(transport_live_check PRIVATE ${BH3_WIN_DEFS})
+  target_compile_options(transport_live_check PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)
 
   # Renders the drawn application icon to PNGs for the .ico resource; run once
   # after changing app/icon_art.hpp, then pack with tools/pack_icon.mjs.
@@ -197,8 +277,14 @@ if(WIN32 AND (BUILD_DESKTOP_APP OR BUILD_DESKTOP_DIAGNOSTIC))
     app/main.cpp
     app/main_window.cpp
     app/main_window.hpp
-    app/add_account_dialog.cpp
-    app/add_account_dialog.hpp
+    app/add_account_sheet.cpp
+    app/add_account_sheet.hpp
+    app/add_account_official_page.cpp
+    app/add_account_official_page.hpp
+    app/add_account_bili_page.cpp
+    app/add_account_bili_page.hpp
+    app/captcha_window.cpp
+    app/captcha_window.hpp
     app/async.cpp
     app/async.hpp
     app/qr_image.cpp
@@ -206,7 +292,25 @@ if(WIN32 AND (BUILD_DESKTOP_APP OR BUILD_DESKTOP_DIAGNOSTIC))
     app/style.hpp
     app/appicon.rc
   )
-  target_link_libraries(Bh3_Scanner PRIVATE scanner_capture Qt6::Widgets Qt6::Network ${OpenCV_LIBS})
+  target_link_libraries(Bh3_Scanner PRIVATE scanner_capture Qt6::Widgets Qt6::Network ${OpenCV_LIBS} advapi32)
+  # 诊断钩子（--screenshot/--page）只在诊断构建编译（整改 §9.1 #5）。
+  if(BUILD_QR_DIAGNOSTIC)
+    target_compile_definitions(Bh3_Scanner PRIVATE BH3_DIAGNOSTIC_HOOKS=1)
+  endif()
+
+  # WebView2（内嵌极验验证窗口）：可选依赖。装了 vcpkg 的 webview2 端口就启用，
+  # 没有则自动退化为"复制链接 + 外部浏览器"（app/captcha_window.cpp 内条件编译）。
+  # 安装：vcpkg install webview2:x64-windows
+  find_path(BH3_WEBVIEW2_INCLUDE_DIR WebView2.h)
+  find_library(BH3_WEBVIEW2_LOADER_LIB NAMES WebView2Loader.dll WebView2Loader)
+  if(BH3_WEBVIEW2_INCLUDE_DIR AND BH3_WEBVIEW2_LOADER_LIB)
+    message(STATUS "WebView2 found: embedded captcha window enabled")
+    target_compile_definitions(Bh3_Scanner PRIVATE BH3_HAS_WEBVIEW2=1)
+    target_include_directories(Bh3_Scanner PRIVATE ${BH3_WEBVIEW2_INCLUDE_DIR})
+    target_link_libraries(Bh3_Scanner PRIVATE ${BH3_WEBVIEW2_LOADER_LIB})
+  else()
+    message(STATUS "WebView2 not found: captcha falls back to external browser")
+  endif()
   target_compile_definitions(Bh3_Scanner PRIVATE ${BH3_WIN_DEFS})
   target_compile_options(Bh3_Scanner PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)
   # appicon.rc references "appicon.ico" relatively; give the resource compiler

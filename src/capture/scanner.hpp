@@ -1,4 +1,6 @@
 #pragma once
+#include "scan/geometry.hpp"
+
 #include <atomic>
 #include <filesystem>
 #include <functional>
@@ -24,6 +26,11 @@ struct Event {
     std::wstring name;   // GameWindow only
     bool found = false;  // GameWindow only
     std::wstring message;
+    // Payload only（设计 D-10）：二维码外框与游戏窗口矩形，**屏幕坐标**。
+    // 自动确认要求二维码落在游戏窗口内；gameWindow 为空（未跟随窗口/窗口已失）
+    // 时不得自动确认——这里的空值语义由调用方按 fail-closed 处理。
+    ScreenBox qrBox;
+    ScreenBox gameWindow;
 };
 
 // Owns the capture worker thread. The sink is invoked on that thread; the UI must

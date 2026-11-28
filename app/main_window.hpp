@@ -1,6 +1,8 @@
 #pragma once
 #include "account/model.hpp"
 #include "account/store.hpp"
+#include "bilibili/client.hpp"
+#include "bilibili/dispatch.hpp"
 #include "capture/scanner.hpp"
 #include "mihoyo/client.hpp"
 #include "net/http.hpp"
@@ -35,7 +37,12 @@ class QTimer;
 // back through Async.
 class MainWindow final : public QMainWindow {
 public:
-    explicit MainWindow(QWidget* parent = nullptr);
+    // dataDir：解析后的数据目录（设计 §4.5），日志与账号库迁移的目标；空串表示
+    // 三层全部不可用（此时日志退回 exe 侧并在窗口内提示）。dataWarning：解析过程的
+    // 非致命说明（如 BH3_DATA_DIR 被忽略的原因），进活动日志。legacyVault：
+    // 0.4.x 旧账号库位置，账号库迁移（D-8）的迁移源；空串 = 不迁移。
+    explicit MainWindow(const std::string& dataDir = {}, const std::string& dataWarning = {},
+                        const std::string& legacyVault = {}, QWidget* parent = nullptr);
     ~MainWindow() override;
 
     // Switches between the scan (0), accounts (1) and settings (2) pages.
@@ -65,7 +72,9 @@ private:
     void stopScan();
     void resumeScanning();
     void onScannerEvent(const scanner::capture::Event& event);
-    void onPayload(const QString& payload);
+    // qrBox/gameWindow：屏幕坐标（设计 D-10 门控）；窗口为空表示未跟随/已失去。
+    void onPayload(const QString& payload, const scanner::ScreenBox& qrBox,
+                   const scanner::ScreenBox& gameWindow);
     void promptConfirm(const scanner::QrPayload& qr, const scanner::account::Account& account);
     // Automatic confirmation: a visible countdown that the user can cancel. The
     // request is only sent when the countdown finishes, never from the scanner
@@ -100,8 +109,14 @@ private:
 
     scanner::Session session_;
     scanner::capture::Scanner scanner_;
-    scanner::net::WinHttpTransport transport_;
-    std::optional<scanner::mihoyo::Client> client_;
+    // 共享所有权（整改 §9.1 #10）：网络 worker 是 detached 线程，可能活到窗口
+    // 析构之后。值成员会让 worker 读到悬垂指针；shared_ptr 让 worker 自己续命，
+    // 关窗时无需"等它跑完"。
+    std::shared_ptr<scanner::net::WinHttpTransport> transport_;
+    std::shared_ptr<scanner::mihoyo::Client> client_;
+    std::shared_ptr<scanner::bilibili::Client> biliClient_;
+    // B 服登录的 dispatch 提供者（缓存 + 社区源 + 手动覆盖，设计 §4.3）。
+    std::shared_ptr<scanner::bilibili::DispatchProvider> dispatchProvider_;
     std::optional<scanner::account::Store> store_;
     std::vector<scanner::account::Account> accounts_;
     std::string currentId_;
@@ -113,6 +128,10 @@ private:
     bool shuttingDown_ = false;
     bool quitting_ = false;     // tray "退出" was chosen, so close means exit
     bool trayHintShown_ = false;
+    std::string dataDir_;       // 解析后的数据目录（日志轮转与设置迁移的目标）
+    std::string dataWarning_;   // 数据目录解析的非致命说明
+    std::string legacyVault_;   // 0.4.x 旧账号库位置（迁移源，D-8）
+    long long logBytes_ = 0;    // 当前日志文件大小缓存（轮转判定，整改 #2）
 
     QSystemTrayIcon* tray_ = nullptr;
     QMenu* trayMenu_ = nullptr;
@@ -154,6 +173,12 @@ private:
     QSpinBox* autoConfirmDelay_ = nullptr;
     QCheckBox* trayBox_ = nullptr;
     QLineEdit* processEdit_ = nullptr;
+    // B 服登录数据（M3）：社区数据源开关 + 手动版本/oa_token/dispatch 兜底。
+    QCheckBox* biliCommunityBox_ = nullptr;
+    QCheckBox* biliManualBox_ = nullptr;
+    QLineEdit* biliVersionEdit_ = nullptr;
+    QLineEdit* biliOaTokenEdit_ = nullptr;
+    QLineEdit* biliDispatchEdit_ = nullptr;
     QLabel* modelDirLabel_ = nullptr;
     QLabel* vaultPathLabel_ = nullptr;
 };

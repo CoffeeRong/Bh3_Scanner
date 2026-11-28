@@ -82,15 +82,36 @@ WinHttpTransport::WinHttpTransport() {
                                WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     }
     if (session_) {
-        // resolve, connect, send, receive (milliseconds)
+        // resolve, connect, send, receive (milliseconds)。非安全项，尽力而为。
         WinHttpSetTimeouts(static_cast<HINTERNET>(session_), 8000, 8000, 15000, 20000);
+        // TLS 协议下限：先试 1.3+1.2（旧系统不认识 1.3 标志会失败），降级为仅 1.2；
+        // 两次都失败 → 会话标记不可用，send 一律报错（fail-closed，整改 §9.1 #3）。
         DWORD protocols = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
+        tlsNote_ = "TLS 1.3 + 1.2";
 #ifdef WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3
         protocols |= WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
+#else
+        tlsNote_ = "TLS 1.2";
 #endif
-        WinHttpSetOption(static_cast<HINTERNET>(session_), WINHTTP_OPTION_SECURE_PROTOCOLS,
-                         &protocols, sizeof(protocols));
+        if (!WinHttpSetOption(static_cast<HINTERNET>(session_), WINHTTP_OPTION_SECURE_PROTOCOLS,
+                              &protocols, sizeof(protocols))) {
+            protocols = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
+            tlsNote_ = "TLS 1.2";
+            if (!WinHttpSetOption(static_cast<HINTERNET>(session_),
+                                  WINHTTP_OPTION_SECURE_PROTOCOLS, &protocols,
+                                  sizeof(protocols))) {
+                WinHttpCloseHandle(static_cast<HINTERNET>(session_));
+                session_ = nullptr;
+                tlsNote_ = "不可用（协议设置失败）";
+            }
+        }
+    } else {
+        tlsNote_ = "不可用（会话初始化失败）";
     }
+}
+
+std::string WinHttpTransport::securityNote() const {
+    return tlsNote_;
 }
 
 WinHttpTransport::~WinHttpTransport() {
@@ -98,6 +119,25 @@ WinHttpTransport::~WinHttpTransport() {
 }
 
 Response WinHttpTransport::send(const Request& request) {
+    unsigned long win32Code = 0;
+    Response response = sendImpl(request, !revocationSkipped_, win32Code);
+    // 吊销状态查询被阻断（CRL/OCSP 不可达）时降级：它只是增强项，不该让登录失败。
+    // 仅对"吊销检查失败"这一专门错误码降级；证书链无效仍会失败（安全边界不放宽）。
+    if (win32Code == ERROR_WINHTTP_SECURE_CERT_REV_FAILED && !revocationSkipped_) {
+        revocationSkipped_ = true;
+        win32Code = 0;
+        response = sendImpl(request, false, win32Code);
+        if (response.error.empty()) {
+            // 成功降级：错误文案里说明一次，便于日志定位（不影响结果）。
+            response.error.clear();
+        }
+    }
+    return response;
+}
+
+Response WinHttpTransport::sendImpl(const Request& request, bool withRevocation,
+                                    unsigned long& win32Code) {
+    win32Code = 0;
     Response response;
     if (!session_) {
         response.error = "无法初始化网络组件";
@@ -129,21 +169,48 @@ Response WinHttpTransport::send(const Request& request) {
     Handle connection(WinHttpConnect(static_cast<HINTERNET>(session_), host.c_str(),
                                      INTERNET_DEFAULT_HTTPS_PORT, 0));
     if (!connection) {
-        response.error = win32Error(GetLastError());
+        win32Code = GetLastError();
+        response.error = win32Error(static_cast<DWORD>(win32Code));
         return response;
     }
     Handle handle(WinHttpOpenRequest(connection, request.post ? L"POST" : L"GET", target.c_str(),
                                      nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
                                      WINHTTP_FLAG_SECURE));
     if (!handle) {
-        response.error = win32Error(GetLastError());
+        win32Code = GetLastError();
+        response.error = win32Error(static_cast<DWORD>(win32Code));
         return response;
     }
 
+    // 安全开关逐项检查（整改 §9.1 #3）：这是防止 stoken 被带到其他主机的唯一机制，
+    // 任何一项设置失败都中止请求，绝不 fail-open。
     DWORD feature = WINHTTP_DISABLE_REDIRECTS;
-    WinHttpSetOption(handle, WINHTTP_OPTION_DISABLE_FEATURE, &feature, sizeof(feature));
+    if (!WinHttpSetOption(handle, WINHTTP_OPTION_DISABLE_FEATURE, &feature, sizeof(feature))) {
+        response.error = "安全选项设置失败（重定向禁用）";
+        return response;
+    }
     feature = WINHTTP_DISABLE_COOKIES;
-    WinHttpSetOption(handle, WINHTTP_OPTION_DISABLE_FEATURE, &feature, sizeof(feature));
+    if (!WinHttpSetOption(handle, WINHTTP_OPTION_DISABLE_FEATURE, &feature, sizeof(feature))) {
+        response.error = "安全选项设置失败（Cookie 禁用）";
+        return response;
+    }
+    // 证书吊销检查：开启失败同样中止（默认不检查吊销，明确要求后才算达标）。
+    // 用法对齐 cpprestsdk：WINHTTP_ENABLE_SSL_REVOCATION 走 WINHTTP_OPTION_ENABLE_FEATURE
+    // （SECURITY_FLAGS 只收 IGNORE 类标志，会报 87）。吊销校验失败会在
+    // SendRequest/ReceiveResponse 阶段报 ERROR_WINHTTP_SECURE_CERT_REV_FAILED（12057）。
+    // withRevocation=false 只在"上一次因吊销查询失败"的重试里出现（见 send()）。
+#ifdef WINHTTP_ENABLE_SSL_REVOCATION
+    if (withRevocation) {
+        DWORD revocation = WINHTTP_ENABLE_SSL_REVOCATION;
+        if (!WinHttpSetOption(handle, WINHTTP_OPTION_ENABLE_FEATURE, &revocation,
+                              sizeof(revocation))) {
+            response.error = "安全选项设置失败（证书吊销检查）";
+            return response;
+        }
+    }
+#else
+    (void)withRevocation;
+#endif
 
     std::wstring headers;
     for (const auto& [name, value] : request.headers) {
@@ -159,11 +226,13 @@ Response WinHttpTransport::send(const Request& request) {
                             request.post ? const_cast<char*>(body.data()) : nullptr,
                             request.post ? static_cast<DWORD>(body.size()) : 0,
                             request.post ? static_cast<DWORD>(body.size()) : 0, 0)) {
-        response.error = win32Error(GetLastError());
+        win32Code = GetLastError();
+        response.error = win32Error(static_cast<DWORD>(win32Code));
         return response;
     }
     if (!WinHttpReceiveResponse(handle, nullptr)) {
-        response.error = win32Error(GetLastError());
+        win32Code = GetLastError();
+        response.error = win32Error(static_cast<DWORD>(win32Code));
         return response;
     }
 
@@ -171,7 +240,8 @@ Response WinHttpTransport::send(const Request& request) {
     if (!WinHttpQueryHeaders(handle, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
                              WINHTTP_HEADER_NAME_BY_INDEX, &status, &statusSize,
                              WINHTTP_NO_HEADER_INDEX)) {
-        response.error = win32Error(GetLastError());
+        win32Code = GetLastError();
+        response.error = win32Error(static_cast<DWORD>(win32Code));
         return response;
     }
     response.status = static_cast<int>(status);
@@ -180,7 +250,8 @@ Response WinHttpTransport::send(const Request& request) {
     for (;;) {
         DWORD read = 0;
         if (!WinHttpReadData(handle, chunk.data(), static_cast<DWORD>(chunk.size()), &read)) {
-            response.error = win32Error(GetLastError());
+            win32Code = GetLastError();
+        response.error = win32Error(static_cast<DWORD>(win32Code));
             return response;
         }
         if (read == 0) break;

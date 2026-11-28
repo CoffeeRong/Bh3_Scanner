@@ -58,6 +58,24 @@ void appendDiscoveryDiagnostic(const std::wstring& text) {
     std::fclose(file);
 }
 
+// 显示器矩形（虚拟桌面坐标）。自动确认门控要把帧内坐标映射成屏幕坐标。
+ScreenBox monitorBox(HMONITOR monitor) {
+    MONITORINFO info{};
+    info.cbSize = sizeof(MONITORINFO);
+    if (!GetMonitorInfoW(monitor, &info)) return {};
+    return {info.rcMonitor.left, info.rcMonitor.top, info.rcMonitor.right,
+            info.rcMonitor.bottom};
+}
+
+// 窗口矩形（含边框/标题栏）：二维码出现在标题栏区域也算"在游戏窗口内"，
+// 这与用户直觉一致，也避免把贴着边缘的正常码判到窗口外。
+ScreenBox windowBox(HWND hwnd) {
+    if (!hwnd) return {};
+    RECT rect{};
+    if (!GetWindowRect(hwnd, &rect)) return {};
+    return {rect.left, rect.top, rect.right, rect.bottom};
+}
+
 std::vector<HMONITOR> collectMonitors() {
     std::vector<HMONITOR> monitors;
     EnumDisplayMonitors(
@@ -98,6 +116,19 @@ bool Scanner::start(Options options, Sink sink, std::wstring& error) {
     for (const auto name : {L"detect.prototxt", L"detect.caffemodel", L"sr.prototxt", L"sr.caffemodel"}) {
         if (!std::filesystem::is_regular_file(options.modelDir / name)) {
             error = L"缺少二维码模型：" + (options.modelDir / name).wstring();
+            return false;
+        }
+    }
+    // OpenCV 的 WeChatQRCode 只接受 std::string 路径（Windows 上按 ANSI 代码页解释），
+    // 非 ASCII 安装目录必然加载失败（整改 §9.1 #9）。提前给出可行动提示，
+    // 而不是在解码线程里报一句"无法加载二维码模型"。
+    {
+        const std::wstring modelPath = options.modelDir.wstring();
+        const bool nonAscii = std::any_of(modelPath.begin(), modelPath.end(),
+                                          [](wchar_t c) { return c > 0x7f; });
+        if (nonAscii) {
+            error = L"程序所在路径含中文或其他非 ASCII 字符，二维码模型无法加载。"
+                    L"请把程序移动到纯英文路径（如 D:\\Bh3_Scanner）后重试。";
             return false;
         }
     }
@@ -254,13 +285,30 @@ void Scanner::Impl::run() {
                 const std::int64_t wall = static_cast<std::int64_t>(std::time(nullptr));
                 if (wall <= 0) continue;
                 const auto result = vision::decodeAdaptiveWithPayloads(*detector, frame, wall);
-                for (const auto& payload : result.payloads) {
+                // 门控用的屏幕坐标（设计 D-10）：帧内坐标 + 显示器原点。
+                // 未跟随窗口时 gameWindow 为空，调用方据此拒绝自动确认（fail-closed）。
+                const ScreenBox monitorScreen = monitorBox(monitor);
+                const ScreenBox gameScreen =
+                    (options.autoDetect && game) ? windowBox(game->hwnd) : ScreenBox{};
+                for (std::size_t i = 0; i < result.payloads.size(); ++i) {
+                    const std::string& payload = result.payloads[i];
                     const std::uint64_t hash = fnv1a(payload);
                     const auto duplicate = std::find_if(recent.begin(), recent.end(),
                                                         [&](const auto& item) { return item.first == hash; });
                     if (duplicate != recent.end()) continue;
                     recent.emplace_back(hash, decodeNow);
-                    emit(Event{Event::Kind::Payload, status, payload, {}, false, {}});
+                    Event event;
+                    event.kind = Event::Kind::Payload;
+                    event.status = status;
+                    event.payload = payload;
+                    if (i < result.boxes.size() && !result.boxes[i].empty()) {
+                        const cv::Rect& box = result.boxes[i];
+                        event.qrBox = {monitorScreen.left + box.x, monitorScreen.top + box.y,
+                                       monitorScreen.left + box.x + box.width,
+                                       monitorScreen.top + box.y + box.height};
+                    }
+                    event.gameWindow = gameScreen;
+                    emit(event);
                 }
             } catch (const std::exception&) {
                 // A decode failure must not tear down capture; the next frame retries.
