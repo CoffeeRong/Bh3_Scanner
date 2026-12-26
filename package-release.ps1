@@ -1,6 +1,62 @@
 ﻿param([string]$VcpkgRoot = (Join-Path $HOME 'vcpkg'))
 $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
+$crtFiles = @('msvcp140.dll', 'msvcp140_1.dll', 'msvcp140_2.dll',
+              'vcruntime140.dll', 'vcruntime140_1.dll', 'concrt140.dll')
+
+function Copy-ReleaseSources([string]$Root, [string]$Destination) {
+    $files = @('CMakeLists.txt', 'LICENSE', 'package-release.ps1', 'UI_DESIGN.md',
+               'README.md', 'RELEASE_README.txt', 'preview.png')
+    $folders = @('app', 'src', 'tests', 'tools', 'docs', 'ScanModel', 'fixtures')
+    if (Test-Path -LiteralPath (Join-Path $Root '.git')) {
+        # Copy the working tree versions of tracked files only, including staged additions.
+        $paths = & git -C $Root -c core.quotepath=false ls-files -- $files $folders
+        if ($LASTEXITCODE -ne 0) { throw 'Failed to enumerate tracked release sources.' }
+    } else {
+        # GitHub source archives and the bundled source/ tree have no Git metadata.
+        $paths = $files + @(foreach ($folder in $folders) {
+            Get-ChildItem -LiteralPath (Join-Path $Root $folder) -Recurse -File |
+                Where-Object { $_.Extension -in '.cpp', '.hpp', '.ico', '.rc', '.ps1', '.mjs',
+                    '.md', '.txt', '.caffemodel', '.prototxt', '.bmp' } |
+                ForEach-Object { $_.FullName.Substring($Root.Length + 1) }
+        })
+    }
+    foreach ($name in $files) {
+        if ($name -notin $paths) { throw "Required release source missing: $name" }
+    }
+    foreach ($name in $paths) {
+        $target = Join-Path $Destination $name
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $target) | Out-Null
+        Copy-Item -LiteralPath (Join-Path $Root $name) -Destination $target
+    }
+}
+
+function Assert-ReleaseRuntime([string]$Package, [string]$Build) {
+    $required = $crtFiles + @('Qt6Core.dll', 'Qt6Gui.dll', 'Qt6Widgets.dll', 'Qt6Network.dll',
+                              'platforms\qwindows.dll')
+    $cache = Get-Content -LiteralPath (Join-Path $Build 'CMakeCache.txt')
+    if (($cache -match '^BH3_WEBVIEW2_INCLUDE_DIR:[^=]+=(?!.*-NOTFOUND$).+$') -and
+        ($cache -match '^BH3_WEBVIEW2_LOADER_LIB:[^=]+=(?!.*-NOTFOUND$).+$')) {
+        $required += 'WebView2Loader.dll'
+    }
+    if (Test-Path -LiteralPath (Join-Path $Package 'imageformats\qjpeg.dll')) {
+        $required += 'jpeg62.dll'
+    }
+    if (Test-Path -LiteralPath (Join-Path $Package 'tls\qopensslbackend.dll')) {
+        $required += 'libssl-3-x64.dll', 'libcrypto-3-x64.dll'
+    }
+    foreach ($file in $required) {
+        if (-not (Test-Path -LiteralPath (Join-Path $Package $file) -PathType Leaf)) {
+            throw "Required runtime missing from release: $file"
+        }
+    }
+    foreach ($module in 'core', 'imgproc', 'objdetect', 'dnn', 'wechat_qrcode') {
+        if (-not (Get-ChildItem -LiteralPath $Package -File -Filter "opencv_$module*.dll")) {
+            throw "OpenCV runtime missing from release: $module"
+        }
+    }
+}
+
 $install = Join-Path $VcpkgRoot 'installed\x64-windows'
 $toolchain = Join-Path $VcpkgRoot 'scripts\buildsystems\vcpkg.cmake'
 $deploy = Join-Path $install 'tools\Qt6\bin\windeployqt.exe'
@@ -22,7 +78,7 @@ if (Test-Path -LiteralPath $deploy) {
     $env:PATH = (Join-Path $install 'bin') + ';' + (Join-Path $install 'tools\Qt6\bin') + ';' + $env:PATH
 }
 Write-Host 'Configuring Release build...'
-& cmake -S $root -B $build -A x64 "-DCMAKE_TOOLCHAIN_FILE=$toolchain" '-DVCPKG_TARGET_TRIPLET=x64-windows' '-DBUILD_DESKTOP_APP=ON'
+& cmake -S $root -B $build -A x64 "-DCMAKE_TOOLCHAIN_FILE=$toolchain" '-DVCPKG_TARGET_TRIPLET=x64-windows' '-DBUILD_DESKTOP_APP=ON' '-DBUILD_QR_DIAGNOSTIC=OFF'
 if ($LASTEXITCODE -ne 0) { throw 'CMake configure failed.' }
 Write-Host 'Building Bh3_Scanner...'
 & cmake --build $build --config Release --target Bh3_Scanner
@@ -31,15 +87,6 @@ $bin = Join-Path $build 'Release'
 $app = Join-Path $bin 'Bh3_Scanner.exe'
 foreach ($required in @($app)) {
     if (-not (Test-Path -LiteralPath $required)) { throw "Build output missing: $required" }
-}
-if (-not (Test-Path -LiteralPath (Join-Path $bin 'platforms\qwindows.dll'))) {
-    throw 'Qt Windows platform plugin qwindows.dll was not deployed by the build.'
-}
-if (-not (Get-ChildItem -LiteralPath $bin -Filter 'opencv_core*.dll' -File)) {
-    throw 'OpenCV runtime DLL not found in the build output.'
-}
-foreach ($dll in @('Qt6Core.dll', 'Qt6Widgets.dll')) {
-    if (-not (Test-Path -LiteralPath (Join-Path $bin $dll))) { throw "Qt runtime DLL missing: $dll" }
 }
 # vcpkg deploys the Qt/OpenCV DLLs into the build output, and the CMake post-build
 # step copies the platform plugins. Verify that here instead of running windeployqt,
@@ -69,7 +116,7 @@ foreach ($name in $qtPluginDirs) {
 }
 # app-local 部署只带主程序的依赖；插件自身引用的第三方运行库要单独带上
 # （imageformats\qjpeg → jpeg62，tls\qopensslbackend → libssl），否则该插件加载失败。
-foreach ($dll in @('jpeg62.dll', 'libssl-3-x64.dll')) {
+foreach ($dll in @('jpeg62.dll', 'libssl-3-x64.dll', 'libcrypto-3-x64.dll')) {
     $src = Join-Path $install "bin\$dll"
     if ((Test-Path -LiteralPath $src) -and (-not (Test-Path -LiteralPath (Join-Path $package $dll)))) {
         Copy-Item -LiteralPath $src -Destination $package
@@ -100,7 +147,7 @@ foreach ($ver in ($redistVersions | Sort-Object Name -Descending)) {
     if ($crt -and (Test-Path -LiteralPath (Join-Path $crt.FullName 'msvcp140.dll'))) { $crtSource = $crt.FullName; break }
 }
 if ($crtSource) {
-    foreach ($dll in @('msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll', 'concrt140.dll')) {
+    foreach ($dll in $crtFiles) {
         $src = Join-Path $crtSource $dll
         if ((Test-Path -LiteralPath $src) -and (-not (Test-Path -LiteralPath (Join-Path $package $dll)))) {
             Copy-Item -LiteralPath $src -Destination $package
@@ -108,38 +155,17 @@ if ($crtSource) {
     }
     Write-Host "Bundled MSVC runtime from $crtSource"
 }
-else {
-    Write-Warning 'MSVC redistributable not found; package relies on the system VC++ Redistributable.'
-}
+Assert-ReleaseRuntime -Package $package -Build $build
+$source = Join-Path $package 'source'
+Copy-ReleaseSources -Root $root -Destination $source
+# Use the same filtered set for runtime assets. CMake's build output may include local files.
 foreach ($name in @('ScanModel', 'fixtures')) {
-    $dir = Join-Path $bin $name
-    if (Test-Path -LiteralPath $dir) { Copy-Item -LiteralPath $dir -Destination $package -Recurse -Force }
-    else {
-        $sourceDir = Join-Path $root $name
-        if (Test-Path -LiteralPath $sourceDir) { Copy-Item -LiteralPath $sourceDir -Destination $package -Recurse }
-    }
+    Copy-Item -LiteralPath (Join-Path $source $name) -Destination $package -Recurse
 }
-foreach ($name in @('ScanModel\detect.prototxt', 'ScanModel\detect.caffemodel', 'ScanModel\sr.prototxt', 'ScanModel\sr.caffemodel')) {
+foreach ($name in @('ScanModel\detect.prototxt', 'ScanModel\detect.caffemodel', 'ScanModel\sr.prototxt',
+                    'ScanModel\sr.caffemodel', 'ScanModel\OPENCV_ZOO_LICENSE.txt')) {
     if (-not (Test-Path -LiteralPath (Join-Path $package $name))) { throw "Package content missing: $name" }
 }
-$source = Join-Path $package 'source'
-New-Item -ItemType Directory -Path $source | Out-Null
-foreach ($name in @('app', 'src', 'tests', 'tools', 'ScanModel', 'fixtures')) {
-    $dir = Join-Path $root $name
-    if (Test-Path -LiteralPath $dir) { Copy-Item -LiteralPath $dir -Destination $source -Recurse }
-}
-foreach ($name in @('DESIGN.md', 'QR_PROBE.md', 'TEST_PLAN.md')) {
-    $path = Join-Path $root "docs\$name"
-    if (Test-Path -LiteralPath $path) {
-        New-Item -ItemType Directory -Path (Join-Path $source 'docs') -Force | Out-Null
-        Copy-Item -LiteralPath $path -Destination (Join-Path $source 'docs')
-    }
-}
-foreach ($name in @('CMakeLists.txt', 'LICENSE', 'package-release.ps1', 'UI_DESIGN.md')) {
-    $path = Join-Path $root $name
-    if (Test-Path -LiteralPath $path) { Copy-Item -LiteralPath $path -Destination $source }
-}
-Copy-Item -LiteralPath (Join-Path $root 'README.md') -Destination $source
 $licenses = Join-Path $package 'dependency-licenses'
 New-Item -ItemType Directory -Path $licenses | Out-Null
 $share = Join-Path $install 'share'
@@ -153,7 +179,12 @@ if (Test-Path -LiteralPath $share) {
         }
     }
 }
-Copy-Item -LiteralPath (Join-Path $root 'RELEASE_README.txt') -Destination (Join-Path $package 'README.txt')
+Copy-Item -LiteralPath (Join-Path $source 'RELEASE_README.txt') -Destination (Join-Path $package 'README.txt')
+$version = (Get-Item -LiteralPath $app).VersionInfo.ProductVersion
+$heading = Get-Content -LiteralPath (Join-Path $package 'README.txt') -Encoding UTF8 -TotalCount 1
+if (-not $version -or -not $heading.StartsWith("Bh3_Scanner $version（")) {
+    throw "Release README does not match executable version $version"
+}
 Compress-Archive -Path (Join-Path $package '*') -DestinationPath $archive
 Write-Host ''
 Write-Host "Package folder: $package"

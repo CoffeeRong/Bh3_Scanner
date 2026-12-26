@@ -14,7 +14,7 @@
 #include <QJsonValue>
 #include <QString>
 
-#include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <map>
 #include <span>
@@ -103,82 +103,52 @@ bool parseAccount(const QJsonObject& object, Account& out, std::string& error) {
 }
 } // namespace
 
-std::filesystem::path Store::defaultPath(std::string& error) {
+std::filesystem::path Store::pathForDataDir(const data_dir::Result& dataDir, std::string& error) {
     error.clear();
-    // 优先级（设计 §4.5 / D-8）：BH3_DATA_DIR（新逃生舱）→ BH3_VAULT_DIR（0.4.1 兼容，
-    // 仅本版本）→ exe\data → %LOCALAPPDATA%\Bh3_Scanner。
-    char dataOverride[MAX_PATH] = {};
-    const DWORD dataLength = GetEnvironmentVariableA("BH3_DATA_DIR", dataOverride, sizeof(dataOverride));
-    std::filesystem::path dataDir;
-    bool haveDataDir = false;
-    if (dataLength > 0 && dataLength < sizeof(dataOverride)) {
-        if (dataOverride[0] == '\\' && dataOverride[1] == '\\') {
-            error = "BH3_DATA_DIR 不接受 UNC 或设备路径";
-            return {};
+    // 只在新版环境变量未生效时兼容 0.4.x 的独立账号库设置。
+    if (dataDir.source != data_dir::Source::EnvOverride) {
+        const auto legacy = qEnvironmentVariable("BH3_VAULT_DIR").toStdString();
+        if (!legacy.empty()) {
+            if (!data_dir::isValidOverride(legacy)) {
+                error = "BH3_VAULT_DIR 必须是盘符绝对路径，不接受 UNC 或设备路径";
+                return {};
+            }
+            if (!data_dir::defaultProbe(legacy)) {
+                error = "BH3_VAULT_DIR 指定的目录不可写";
+                return {};
+            }
+            return data_dir::pathFromUtf8(legacy) / L"accounts.dat";
         }
-        dataDir = dataOverride;
-        haveDataDir = true;
+    }
+    if (dataDir.directory.empty()) {
+        error = "无法创建数据目录（三层位置均不可写）";
+        return {};
+    }
+    return data_dir::pathFromUtf8(dataDir.directory) / L"accounts.dat";
+}
+
+// 命令行自检没有 QApplication，使用系统路径并复用桌面程序的目录选择规则。
+std::filesystem::path Store::defaultPath(std::string& error) {
+    data_dir::Options options;
+    options.envValue = qEnvironmentVariable("BH3_DATA_DIR").toStdString();
+
+    std::wstring exePath(32768, L'\0');
+    const DWORD length = GetModuleFileNameW(nullptr, exePath.data(), static_cast<DWORD>(exePath.size()));
+    if (length > 0 && length < exePath.size()) {
+        exePath.resize(length);
+        options.exeDir = pathToUtf8(std::filesystem::path(exePath).parent_path());
     }
 
-    char vaultOverride[MAX_PATH] = {};
-    const DWORD overrideLength =
-        GetEnvironmentVariableA("BH3_VAULT_DIR", vaultOverride, sizeof(vaultOverride));
-    if (!haveDataDir && overrideLength > 0 && overrideLength < sizeof(vaultOverride)) {
-        if (vaultOverride[0] == '\\' && vaultOverride[1] == '\\') {
-            error = "BH3_VAULT_DIR 不接受 UNC 或设备路径";
-            return {};
-        }
-        std::filesystem::path base(vaultOverride);
-        if (base.is_relative()) {
-            error = "BH3_VAULT_DIR 必须是绝对路径";
-            return {};
-        }
-        std::error_code ec;
-        create_directories(base, ec);
-        if (ec) {
-            error = "无法创建 BH3_VAULT_DIR 指定的目录";
-            return {};
-        }
-        return base / L"accounts.dat";
+    PWSTR raw = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &raw)) && raw) {
+        options.appDataBase = pathToUtf8(raw);
     }
-
-    if (!haveDataDir) {
-        wchar_t exePath[MAX_PATH] = {};
-        GetModuleFileNameW(nullptr, exePath, MAX_PATH);
-        const std::filesystem::path exeDir = std::filesystem::path(exePath).parent_path();
-        std::filesystem::path appBase;
-        wchar_t* raw = nullptr;
-        const HRESULT hr = SHGetKnownFolderPath(FOLDERID_LocalAppData, KF_FLAG_CREATE, nullptr, &raw);
-        if (SUCCEEDED(hr) && raw) {
-            appBase = std::filesystem::path(raw);
-            CoTaskMemFree(raw);
-        }
-        scanner::data_dir::Options options;
-        options.exeDir = pathToUtf8(exeDir);
-        if (!appBase.empty()) options.appDataBase = pathToUtf8(appBase);
-        const auto resolved = scanner::data_dir::resolve(options);
-        if (resolved.source == scanner::data_dir::Source::None) {
-            error = "无法创建数据目录（三层位置均不可写）";
-            return {};
-        }
-        dataDir = scanner::data_dir::pathFromUtf8(resolved.directory);
-        haveDataDir = true;
-    }
-    return dataDir / L"accounts.dat";
+    CoTaskMemFree(raw);
+    return pathForDataDir(data_dir::resolve(options), error);
 }
 
 void Store::setLegacyPath(const std::filesystem::path& path) {
     legacyPath_ = path;
-}
-
-// 0.4.1 默认账号库位置（迁移源，D-8 后由数据目录取代）。
-std::filesystem::path legacyVaultPath() {
-    PWSTR raw = nullptr;
-    const HRESULT hr = SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &raw);
-    if (FAILED(hr) || !raw) return {};
-    std::filesystem::path base(raw);
-    CoTaskMemFree(raw);
-    return base / L"Bh3_Scanner" / L"accounts.dat";
 }
 
 Store::Store(std::filesystem::path file) : file_(std::move(file)) {}
@@ -186,34 +156,36 @@ Store::Store(std::filesystem::path file) : file_(std::move(file)) {}
 StoreResult Store::load() {
     StoreResult result;
     std::error_code ec;
-    bool fileExists = std::filesystem::exists(file_, ec);
+    const bool fileExists = std::filesystem::exists(file_, ec);
     if (ec) {
         result.error = "无法访问账号数据文件";
         return result;
     }
 
-    // 0.4.x 旧位置迁移（D-8）：仅当显式 setLegacyPath 时生效（生产由 MainWindow
-    // 注入真实旧位置；测试绝不默认指向真实用户库）。新位置无文件且旧位置有 →
-    // 复制过来。旧文件清退见 load 尾部的自愈式删除（失败留给下次启动重试）。
-    const std::filesystem::path legacy = legacyPath_;
-    if (!fileExists && !legacy.empty() && legacy != file_) {
-        std::error_code copyEc;
-        if (std::filesystem::exists(legacy, copyEc) &&
-            std::filesystem::copy_file(legacy, file_, std::filesystem::copy_options::none,
-                                       copyEc)) {
-            fileExists = true;
-        }
-    }
+    // 两处可能是独立的账号库。目标存在时不访问旧库，复制失败不能当空库启动。
     if (!fileExists) {
-        result.ok = true;
-        result.missing = true;
-        return result;
+        if (legacyPath_.empty() || legacyPath_ == file_ || !std::filesystem::exists(legacyPath_, ec)) {
+            if (ec) {
+                result.error = "无法访问旧账号库";
+            } else {
+                result.ok = true;
+                result.missing = true;
+            }
+            return result;
+        }
+        if (!std::filesystem::copy_file(legacyPath_, file_, std::filesystem::copy_options::none, ec)) {
+            result.error = "无法迁移旧账号库，已保留原文件";
+            return result;
+        }
     }
 
     DpapiResult encrypted = loadEncrypted(file_);
     if (!encrypted) {
-        result.damaged = true;
-        result.error = "无法解密账号数据（Win32 " + std::to_string(encrypted.error) + "）";
+        // 文件占用、权限不足等读取失败不能作为损坏隔离的依据。
+        // CryptUnprotectData also returns ERROR_INVALID_PARAMETER for a truncated blob.
+        result.damaged = encrypted.error == ERROR_INVALID_DATA ||
+                         encrypted.error == ERROR_INVALID_PARAMETER;
+        result.error = "无法读取或解密账号数据（Win32 " + std::to_string(encrypted.error) + "）";
         return result;
     }
     if (encrypted.bytes.size() > kMaxDocumentBytes) {
@@ -236,10 +208,14 @@ StoreResult Store::load() {
     }
     const QJsonObject root = document.object();
     // schema 1（0.4.x，全官服）与 2（B 服字段）都可读；写入时统一升为 2。
-    const int schema = root.value("schema").toInt(-1);
+    const auto schema = root.value("schema").toInteger(-1);
+    if (schema > kSchema) {
+        result.error = "账号数据版本较新，请升级程序";
+        return result;
+    }
     if (schema != 1 && schema != 2) {
         result.damaged = true;
-        result.error = schema > kSchema ? "账号数据版本较新，请升级程序" : "账号数据版本不受支持";
+        result.error = "账号数据版本不受支持";
         return result;
     }
     const QJsonValue list = root.value("accounts");
@@ -256,7 +232,11 @@ StoreResult Store::load() {
         return result;
     }
     for (const QJsonValue& item : array) {
-        if (!item.isObject()) continue;
+        if (!item.isObject()) {
+            result.damaged = true;
+            result.error = "账号条目格式错误";
+            return result;
+        }
         Account account;
         std::string error;
         if (!parseAccount(item.toObject(), account, error)) {
@@ -275,23 +255,12 @@ StoreResult Store::load() {
         result.accounts.push_back(std::move(account));
     }
     result.ok = true;
-    // 迁移清退（自愈式）：旧文件在新位置加载成功后即可删除；失败（如安全软件
-    // 拦截 AppData 删除——README 已记录的火绒同类行为）不阻塞启动，把原因带出
-    // 给活动日志，下次启动自动重试。清只读位后再试一次是廉价的稳健性措施。
-    if (!legacy.empty() && legacy != file_ && std::filesystem::exists(file_, ec)) {
-        std::error_code removeEc;
-        std::filesystem::remove(legacy, removeEc);
-        if (removeEc) {
-            std::error_code permEc;
-            std::filesystem::permissions(legacy, std::filesystem::perms::owner_write, permEc);
-            std::filesystem::remove(legacy, removeEc);
-        }
-        std::error_code dirEc;
-        std::filesystem::remove(legacy.parent_path(), dirEc); // 空目录一并清退；非空忽略
-        if (removeEc) {
-            result.legacyCleanup =
-                "旧账号库清退未完成：" + removeEc.message() +
-                "（可能被安全软件拦截；可在信任本程序后手动删除，或下次启动自动重试）";
+    // 仅清理本次复制并完整验证过的迁移源。以后启动时无法证明两处数据仍然一致。
+    if (!fileExists) {
+        if (std::filesystem::remove(legacyPath_, ec)) {
+            std::filesystem::remove(legacyPath_.parent_path(), ec); // 仅删除空目录
+        } else if (ec) {
+            result.legacyCleanup = "账号库迁移成功，旧文件未能删除，请核对后手动清理。";
         }
     }
     return result;

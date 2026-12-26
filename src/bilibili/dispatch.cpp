@@ -3,6 +3,7 @@
 #include <QByteArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QSaveFile>
 
 #include <fstream>
 #include <sstream>
@@ -52,8 +53,8 @@ bool DispatchProvider::loadCache(Cache& cache) const {
     cache.version = root.value("version").toString().toStdString();
     cache.oaToken = root.value("oa_token").toString().toStdString();
     cache.dispatch = root.value("dispatch").toString().toStdString();
-    cache.updatedAt = static_cast<std::int64_t>(root.value("updated_at").toDouble());
-    return !cache.dispatch.empty();
+    cache.updatedAt = root.value("updated_at").toInteger();
+    return !cache.dispatch.empty() && cache.updatedAt > 0;
 }
 
 void DispatchProvider::saveCache(const Cache& cache) const {
@@ -68,10 +69,10 @@ void DispatchProvider::saveCache(const Cache& cache) const {
     root.insert("oa_token", QString::fromStdString(cache.oaToken));
     root.insert("dispatch", QString::fromStdString(cache.dispatch));
     root.insert("updated_at", static_cast<double>(cache.updatedAt));
-    std::ofstream file(cacheFile_, std::ios::binary | std::ios::trunc);
-    if (!file) return;
+    QSaveFile file(QString::fromStdWString(cacheFile_.wstring()));
+    if (!file.open(QIODevice::WriteOnly)) return;
     const QByteArray bytes = QJsonDocument(root).toJson(QJsonDocument::Compact);
-    file.write(bytes.constData(), bytes.size());
+    if (file.write(bytes) == bytes.size()) file.commit();
 }
 
 mihoyo::Result<std::string> DispatchProvider::resolve(std::int64_t now, std::string* source) {
@@ -87,7 +88,10 @@ mihoyo::Result<std::string> DispatchProvider::resolve(std::int64_t now, std::str
 
     // 2. 本地缓存（未过期）。0 表示永不过期——仅当用户显式选择手动模式时使用。
     Cache cache;
-    const bool cached = loadCache(cache);
+    // 切换版本或更换 oa_token 后，旧缓存不再适用，也不可作为过期兜底。
+    const bool cached = loadCache(cache) &&
+        (options_.manualVersion.empty() || cache.version == options_.manualVersion) &&
+        (options_.manualOaToken.empty() || cache.oaToken == options_.manualOaToken);
     const bool cacheFresh =
         cached && (options_.cacheTtlSeconds <= 0 ||
                    (now >= cache.updatedAt &&
@@ -97,11 +101,12 @@ mihoyo::Result<std::string> DispatchProvider::resolve(std::int64_t now, std::str
         return mihoyo::Result<std::string>::success(cache.dispatch);
     }
 
-    if (!options_.allowCommunity) {
+    const bool manualQuery = !options_.manualVersion.empty() && !options_.manualOaToken.empty();
+    if (!options_.allowCommunity && !manualQuery) {
         return mihoyo::Result<std::string>::failure(
             ApiError{ApiError::Kind::Server, 0,
                      "未取得 B 服登录分发信息，且已禁用社区数据源；"
-                     "请在设置中填写版本信息或重新启用社区数据源"});
+                     "请填写版本与 oa_token、指定 dispatch 或重新启用社区数据源"});
     }
 
     // 3. 社区源 A：当前游戏版本（手动版本优先）。
@@ -163,7 +168,7 @@ mihoyo::Result<std::string> DispatchProvider::resolve(std::int64_t now, std::str
         fresh.dispatch = dispatch.value;
         fresh.updatedAt = now;
         saveCache(fresh);
-        setSource("社区源（版本 " + version + "，在线获取）");
+        setSource((manualQuery ? "手动指定（版本 " : "社区源（版本 ") + version + "，在线获取）");
         return dispatch;
     }
 

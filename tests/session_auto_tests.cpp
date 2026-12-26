@@ -13,9 +13,63 @@ std::uint64_t captureSession(Session& session) {
     assert(session.snapshot().state == State::Capturing);
     return g;
 }
+
+std::uint64_t armGameLogin(Session& session, const char* ticket) {
+    const auto g = session.start(true, true);
+    session.accountReady(g, true);
+    const bool accepted = session.submitTicket(g, ticket, 1000, 100);
+    assert(accepted);
+    session.scanResult(g, true, true);
+    assert(session.snapshot().state == State::AutoConfirmPending);
+    return g;
+}
+
+void checkCaptureTransitions() {
+    Session session;
+    auto g = armGameLogin(session, "window-closed");
+    session.gameClosed(g);
+    assert(session.snapshot().state == State::WaitingForGame);
+    assert(session.snapshot().target == Target::None);
+    session.gameAppeared(g);
+    assert(session.snapshot().state == State::Capturing);
+    assert(!session.activeTicket() && !session.autoConfirmDue(g));
+    assert(session.isSuppressed("window-closed"));
+
+    g = armGameLogin(session, "capture-lost");
+    session.captureLost(g);
+    assert(session.snapshot().state == State::Recovering);
+    session.captureRecovered(g);
+    assert(session.snapshot().state == State::Capturing);
+    assert(!session.activeTicket() && !session.autoConfirmDue(g));
+    assert(session.isSuppressed("capture-lost"));
+
+    // A replacement window or monitor produces one new GameWindow event.
+    g = armGameLogin(session, "window-changed");
+    session.gameAppeared(g);
+    assert(session.snapshot().state == State::Capturing);
+    assert(!session.activeTicket() && !session.autoConfirmDue(g));
+    assert(session.isSuppressed("window-changed"));
+
+    // A queued event from the old capture worker must not affect its successor.
+    const auto stale = g;
+    session.stop();
+    g = armGameLogin(session, "new-window");
+    session.gameClosed(stale);
+    session.gameAppeared(stale);
+    session.captureLost(stale);
+    assert(session.snapshot().gameAvailable);
+    assert(session.snapshot().state == State::AutoConfirmPending);
+    assert(!session.autoConfirmDue(stale));
+    assert(session.autoConfirmDue(g));
+    // Once the login starts, capture loss cannot abort the network operation.
+    session.gameClosed(g);
+    session.captureLost(g);
+    assert(session.snapshot().state == State::Confirming);
+}
 } // namespace
 
 int main() {
+    checkCaptureTransitions();
     Session session;
 
     // Automatic path: the decision waits in a cancellable state.

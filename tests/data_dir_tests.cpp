@@ -3,7 +3,9 @@
 #include "data_dir.hpp"
 #include "test_temp.hpp"
 
-#include <cassert>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
 #include <iostream>
 #include <map>
 #include <string>
@@ -47,7 +49,8 @@ int main() {
     }
 
     // 2. UNC / 设备路径 / 相对路径 → 拒绝并回落 exe\data。
-    for (const char* bad : {"\\\\server\\share", "\\\\.\\pipe", "//server/share", "data"}) {
+    for (const char* bad : {"\\\\server\\share", "\\\\.\\pipe", "//server/share", "data",
+                            "D:", "D:relative", "/root", "1:/invalid"}) {
         Options options;
         options.envValue = bad;
         options.exeDir = "E:/app";
@@ -113,15 +116,36 @@ int main() {
 
     // 8. defaultProbe 真实文件系统：临时目录可写、不可创建的路径失败。
     {
-        const std::string scratch =
-            test_support::utf8(test_support::makeScratchDir(L"data-dir-probe")) + "/data-probe";
+        const auto root = test_support::makeScratchDir(L"data-dir-probe");
+        const auto dir = root / L"中文目录";
+        std::filesystem::create_directory(dir);
+        const auto existing = dir / L".__data_probe";
+        std::ofstream(existing) << "keep";
+        const std::string scratch = test_support::utf8(dir.wstring());
         CHECK(scanner::data_dir::defaultProbe(scratch));
-        CHECK(!scanner::data_dir::defaultProbe(std::string("Z:/definitely/missing/root")));
+        CHECK(std::filesystem::file_size(existing) == 4);
+        CHECK(!scanner::data_dir::defaultProbe(test_support::utf8(existing.wstring())));
         Options options;
         options.exeDir = scratch;
         const auto result = resolve(options); // 默认探测
         CHECK(result.source == Source::ExeData);
         CHECK(result.directory == scratch + "/data");
+        test_support::removeScratchDir(root);
+    }
+
+    // 9. 覆盖值为盘符根目录时，不能去掉最后一个分隔符而退化为盘符相对路径。
+    for (const char* root : {"D:/", "d:\\"}) {
+        Options options;
+        options.envValue = root;
+        const auto result = resolve(options, probeFrom({{root, true}}));
+        CHECK(result.source == Source::EnvOverride);
+        CHECK(result.directory == root);
+        CHECK(scanner::data_dir::pathFromUtf8(result.directory).is_absolute());
+
+        options.envValue.clear();
+        options.exeDir = root;
+        const std::string expected = std::string(root) + "data";
+        CHECK(resolve(options, probeFrom({{expected, true}})).directory == expected);
     }
 
     std::cout << "data_dir_tests passed\n";

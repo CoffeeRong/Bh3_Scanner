@@ -2,9 +2,12 @@
 #include "account/model.hpp"
 
 #include <filesystem>
-#include <optional>
 #include <string>
 #include <vector>
+
+namespace scanner::data_dir {
+struct Result;
+}
 
 namespace scanner::account {
 struct StoreResult {
@@ -30,6 +33,8 @@ public:
     std::filesystem::path quarantine() const;
 
     const std::filesystem::path& path() const { return file_; }
+    static std::filesystem::path pathForDataDir(const data_dir::Result& dataDir,
+                                                std::string& error);
     static std::filesystem::path defaultPath(std::string& error);
 
     // 0.4.x 旧账号库位置的迁移源。必须显式设置（生产由 main.cpp 注入真实旧位置；

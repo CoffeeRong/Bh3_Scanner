@@ -1,1 +1,26 @@
+#include <winver.h>
+
 1 ICON "appicon.ico"
+
+1 VERSIONINFO
+ FILEVERSION BH3_VERSION_MAJOR,BH3_VERSION_MINOR,BH3_VERSION_PATCH,0
+ PRODUCTVERSION BH3_VERSION_MAJOR,BH3_VERSION_MINOR,BH3_VERSION_PATCH,0
+ FILEOS VOS_NT_WINDOWS32
+ FILETYPE VFT_APP
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "FileDescription", "Bh3_Scanner"
+            VALUE "FileVersion", BH3_VERSION
+            VALUE "OriginalFilename", "Bh3_Scanner.exe"
+            VALUE "ProductName", "Bh3_Scanner"
+            VALUE "ProductVersion", BH3_VERSION
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

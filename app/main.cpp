@@ -13,6 +13,7 @@
 #include <QApplication>
 #include <QDir>
 #include <QFile>
+#include <QFileInfo>
 #include <QLocalServer>
 #include <QLocalSocket>
 #include <QPixmap>
@@ -61,86 +62,11 @@ int main(int argc, char** argv) {
     QApplication::setOrganizationName(QStringLiteral("Bh3_Scanner"));
     QApplication::setOrganizationDomain(QStringLiteral("bh3-scanner.local"));
     QApplication::setApplicationName(QStringLiteral("Bh3_Scanner"));
-    QApplication::setApplicationVersion(QStringLiteral("0.5.1"));
+    QApplication::setApplicationVersion(QStringLiteral(BH3_VERSION));
 
     QApplication app(argc, argv);
     if (auto* fusion = QStyleFactory::create(QStringLiteral("Fusion"))) {
         app.setStyle(fusion);
-    }
-
-    // 数据目录（设计 §4.5，整改 #2/#4）：设置、日志与（M2 后续步骤的）账号库全部
-    // 收敛到 data\，随程序目录删除。安全软件曾静默丢弃本程序的 HKCU 写入
-    // （火绒 2026-11-28），因此不再依赖注册表，INI 落在数据目录里。
-    std::string dataDir;
-    std::string dataWarning;
-    std::string appDataBase; // %LOCALAPPDATA% 根（0.4.x 旧数据位置的迁移源）
-    {
-        scanner::data_dir::Options options;
-        char envValue[512] = {};
-        const DWORD envLength =
-            GetEnvironmentVariableA("BH3_DATA_DIR", envValue, sizeof(envValue));
-        if (envLength > 0 && envLength < sizeof(envValue)) options.envValue = envValue;
-        options.exeDir = QCoreApplication::applicationDirPath().toStdString();
-        wchar_t* rawAppData = nullptr;
-        if (SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &rawAppData) == S_OK &&
-            rawAppData) {
-            appDataBase = QString::fromStdWString(std::wstring(rawAppData)).toStdString();
-            options.appDataBase = appDataBase;
-            CoTaskMemFree(rawAppData);
-        }
-        const auto resolved = scanner::data_dir::resolve(options);
-        dataDir = resolved.directory;
-        dataWarning = resolved.warning;
-    }
-    if (!dataDir.empty()) {
-        QSettings::setDefaultFormat(QSettings::IniFormat);
-        QSettings::setPath(QSettings::IniFormat, QSettings::UserScope,
-                           QString::fromStdString(dataDir));
-    }
-
-    // 0.4.x 设置迁移（一次性）：旧 INI 位于 0.4.1 的账号库目录（%LOCALAPPDATA%
-    // \Bh3_Scanner）。IniFormat 的默认 QSettings 按 组织名\应用名 分层，
-    // 目标 = dataDir\Bh3_Scanner\Bh3_Scanner.ini。合并语义：目标已有键不动
-    // （本启动可能已写入默认值），只补缺失键；旧键全部落地后删除旧文件；
-    // 任一步失败保留旧文件，下次启动重试。
-    if (!dataDir.empty() && !appDataBase.empty()) {
-        {
-            const QString oldIni = QString::fromStdString(appDataBase) +
-                                   QStringLiteral("/Bh3_Scanner/Bh3_Scanner.ini");
-            QDir().mkpath(QString::fromStdString(dataDir) + QStringLiteral("/Bh3_Scanner"));
-            const QString newIni = QString::fromStdString(dataDir) +
-                                   QStringLiteral("/Bh3_Scanner/Bh3_Scanner.ini");
-            if (QFile::exists(oldIni)) {
-                // 读取句柄在删除前先销毁：QSettings 实例存活时 remove 可能被锁拒绝，
-                // 所以值在作用域内拷出（键 → 值）。
-                QStringList keys;
-                std::vector<std::pair<QString, QVariant>> values;
-                {
-                    const QSettings oldSettings(oldIni, QSettings::IniFormat);
-                    keys = oldSettings.allKeys();
-                    for (const QString& key : keys) {
-                        values.push_back({key, oldSettings.value(key)});
-                    }
-                }
-                if (!values.empty()) {
-                    QSettings newSettings(newIni, QSettings::IniFormat);
-                    for (const auto& [key, value] : values) {
-                        if (!newSettings.contains(key)) {
-                            newSettings.setValue(key, value);
-                        }
-                    }
-                    newSettings.sync();
-                }
-                QSettings verifySettings(newIni, QSettings::IniFormat);
-                bool allPresent = true;
-                for (const QString& key : keys) {
-                    if (!verifySettings.contains(key)) allPresent = false;
-                }
-                if (allPresent && !keys.isEmpty()) {
-                    QFile::remove(oldIni); // 失败则保留旧文件，下次启动重试
-                }
-            }
-        }
     }
 
     // Bind the Async singleton to the GUI thread up front. Workers on capture
@@ -169,11 +95,40 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    std::string legacyVault;
-    if (!appDataBase.empty()) {
-        legacyVault = appDataBase + "/Bh3_Scanner/accounts.dat"; // 0.4.x 旧账号库位置
+    // 先取得单实例锁，再探测目录和迁移数据，避免二次启动与主进程同时写文件。
+    scanner::data_dir::Options options;
+    options.envValue = qEnvironmentVariable("BH3_DATA_DIR").toStdString();
+    options.exeDir = QCoreApplication::applicationDirPath().toStdString();
+    PWSTR raw = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &raw)) && raw) {
+        options.appDataBase = QString::fromWCharArray(raw).toStdString();
     }
-    MainWindow window(dataDir, dataWarning, legacyVault);
+    CoTaskMemFree(raw);
+    auto data = scanner::data_dir::resolve(options);
+    if (!data.directory.empty()) {
+        QSettings::setDefaultFormat(QSettings::IniFormat);
+        QSettings::setPath(QSettings::IniFormat, QSettings::UserScope,
+                           QString::fromStdString(data.directory));
+    }
+
+    // 只在默认目录首次使用时迁移 0.4.x 数据。显式指定的目录应与其他安装相互独立。
+    std::filesystem::path legacyVault;
+    if (data.source == scanner::data_dir::Source::ExeData && !options.appDataBase.empty()) {
+        const QDir legacy(QString::fromStdString(options.appDataBase) + QStringLiteral("/Bh3_Scanner"));
+        const QString oldIni = legacy.filePath(QStringLiteral("Bh3_Scanner.ini"));
+        const QString newIni = QSettings().fileName();
+        if (QFile::exists(oldIni) && !QFile::exists(newIni)) {
+            if (!QDir().mkpath(QFileInfo(newIni).absolutePath()) || !QFile::copy(oldIni, newIni)) {
+                data.warning += " 旧设置迁移失败，已保留原文件。";
+            } else if (!QFile::remove(oldIni)) {
+                data.warning += " 旧设置已复制，原文件仍保留。";
+            }
+        }
+        if (qEnvironmentVariableIsEmpty("BH3_VAULT_DIR")) {
+            legacyVault = legacy.filePath(QStringLiteral("accounts.dat")).toStdWString();
+        }
+    }
+    MainWindow window(data, legacyVault);
 
     // The pipe is only the wake-up channel; uniqueness is the mutex above.
     QLocalServer instanceServer;

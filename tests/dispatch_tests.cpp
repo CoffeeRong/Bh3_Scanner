@@ -277,6 +277,45 @@ int run() {
         CHECK(source.find("已过期") != std::string::npos);
     }
 
+    // 手动参数必须优先于未过期的旧缓存。关闭社区源时只访问指定版本的分发接口。
+    {
+        const auto manualCache = dir / L"manual.json";
+        ScriptedTransport transport;
+        Client client(transport);
+        DispatchOptions options;
+        options.allowCommunity = false;
+        options.manualVersion = "9.2";
+        options.manualOaToken = "first";
+        for (const std::string region : {"first", "changed-version", "changed-token"}) {
+            if (region == "changed-version") options.manualVersion = "9.3";
+            if (region == "changed-token") options.manualOaToken = "second";
+            const auto response = jsonResponse(QJsonObject{{"region", QString::fromStdString(region)}});
+            transport.responses.push_back(response);
+            DispatchProvider provider(client, manualCache, options);
+            std::string source;
+            const auto fresh = provider.resolve(now, &source);
+            CHECK(fresh.ok() && fresh.value == response.body);
+            CHECK(source.find("手动指定") != std::string::npos);
+            CHECK(transport.calls.size() == 1);
+            CHECK(transport.calls.front().find("query_gameserver") != std::string::npos);
+            CHECK(transport.calls.front().find(options.manualVersion) != std::string::npos);
+            CHECK(transport.calls.front().find("token=" + options.manualOaToken) != std::string::npos);
+            transport.calls.clear();
+            const auto hit = provider.resolve(now + 1);
+            CHECK(hit.ok() && hit.value == fresh.value && transport.calls.empty());
+        }
+        options.manualVersion = "9.4";
+        options.manualOaToken.clear();
+        CHECK(!DispatchProvider(client, manualCache, options).resolve(now).ok());
+        CHECK(transport.calls.empty());
+        options.allowCommunity = true;
+        transport.responses.push_back(oaVersionsResponse(QJsonObject{
+            {"9.3", entry("other", R"({"region":"other"})")},
+        }));
+        CHECK(!DispatchProvider(client, manualCache, options).resolve(now).ok());
+        CHECK(transport.calls.size() == 1);
+    }
+
     test_support::removeScratchDir(dir);
     std::puts("Dispatch tests passed");
     return 0;

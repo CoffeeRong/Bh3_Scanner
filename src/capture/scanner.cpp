@@ -45,11 +45,12 @@ std::uint64_t fnv1a(std::string_view value) {
 // so a "waiting for game window" mystery can be answered from the file.
 void appendDiscoveryDiagnostic(const std::wstring& text) {
     wchar_t exePath[MAX_PATH * 4] = {};
-    if (!GetModuleFileNameW(nullptr, exePath, static_cast<DWORD>(std::size(exePath)))) return;
+    const auto length = GetModuleFileNameW(nullptr, exePath, static_cast<DWORD>(std::size(exePath)));
+    if (!length || length >= std::size(exePath)) return;
     std::filesystem::path logFile =
         std::filesystem::path(exePath).parent_path() / L"scanner_debug.log";
-    FILE* file = _wfopen(logFile.c_str(), L"a, ccs=UTF-8");
-    if (!file) return;
+    FILE* file = nullptr;
+    if (_wfopen_s(&file, logFile.c_str(), L"a, ccs=UTF-8") != 0) return;
     const auto seconds = std::time(nullptr);
     std::tm local{};
     localtime_s(&local, &seconds);
@@ -261,7 +262,6 @@ void Scanner::Impl::run() {
                 }
                 nextDecode[monitor] = Clock::now();
             }
-            anyActive = true;
             cv::Mat frame;
             HRESULT hr = E_FAIL;
             try {
@@ -276,6 +276,10 @@ void Scanner::Impl::run() {
                 display.delay();
                 continue;
             }
+            anyActive = true;
+            // Announce recovery before the first payload so it is not dropped
+            // by the session while the capture worker de-duplicates that frame.
+            setStatus(Status::Capturing);
             if (hr != S_OK || frame.empty()) continue;
             const auto decodeNow = Clock::now();
             const auto scheduled = nextDecode.find(monitor);

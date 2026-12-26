@@ -56,6 +56,11 @@ int main() {
     policy.configure(two);
     policy.onAutoConfirmRan();
     policy.onAutoConfirmRan();
+    // Changing the delay while scanning changes the next countdown without
+    // replenishing the budget of the current session.
+    two.delayMs = 15000;
+    policy.configure(two);
+    assert(policy.delayMs() == 15000);
     assert(policy.used() == 2);
     assert(policy.evaluate(qr, official, cache.isSuppressed(qr.ticket), 100) == AutoConfirmDecision::LimitReached);
     policy.resetSession();
@@ -76,6 +81,9 @@ int main() {
 
     // One failure disables auto-confirm for the session rather than retrying.
     policy.onAutoConfirmFailed();
+    two.delayMs = 3000;
+    policy.configure(two);
+    assert(policy.delayMs() == 3000);
     assert(policy.failedThisSession());
     assert(policy.evaluate(qr, official, cache.isSuppressed(qr.ticket), 100) == AutoConfirmDecision::Disabled);
     policy.resetSession();

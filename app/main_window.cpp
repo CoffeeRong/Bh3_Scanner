@@ -39,7 +39,6 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
-#include <shlobj.h>
 
 #include <QMessageBox>
 #include <QMenu>
@@ -120,8 +119,15 @@ QString processNameFromSettings() {
     return settings.value(QStringLiteral("scan/process"), QStringLiteral("BH3.exe")).toString();
 }
 
-// B 服 dispatch 的设置来源（设计 §4.3）：社区数据源开关、手动版本/oa_token、
-// 直接粘贴 dispatch 的兜底。设置页改动后由 applySettings 重新注入。
+// 两个协议客户端都借用 transport。后台任务拿到任一客户端，便同时持有其传输层。
+struct LoginClients {
+    explicit LoginClients(std::string deviceId) : official(transport, std::move(deviceId)) {}
+    scanner::net::WinHttpTransport transport;
+    scanner::mihoyo::Client official;
+    scanner::bilibili::Client bili{transport};
+};
+
+// 在 GUI 线程读取一次设置，登录期间的修改只影响下一次请求。
 scanner::bilibili::DispatchOptions biliDispatchOptions(const QSettings& settings) {
     scanner::bilibili::DispatchOptions options;
     options.allowCommunity =
@@ -135,9 +141,9 @@ scanner::bilibili::DispatchOptions biliDispatchOptions(const QSettings& settings
             settings.value(QStringLiteral("bilibili/version")).toString().trimmed().toStdString();
         options.manualOaToken =
             settings.value(QStringLiteral("bilibili/oa_token")).toString().trimmed().toStdString();
+        options.manualDispatch =
+            settings.value(QStringLiteral("bilibili/dispatch")).toString().trimmed().toStdString();
     }
-    options.manualDispatch =
-        settings.value(QStringLiteral("bilibili/dispatch")).toString().trimmed().toStdString();
     return options;
 }
 
@@ -152,72 +158,50 @@ QIcon appIcon() {
     return icon;
 }
 
-// 整改 #2：日志不再记录含 Windows 用户名的完整路径——%LOCALAPPDATA% 前缀替换为占位。
-QString displayPath(const std::wstring& path) {
-    wchar_t* raw = nullptr;
-    if (SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &raw) == S_OK && raw) {
-        std::wstring base(raw);
-        CoTaskMemFree(raw);
-        if (path.rfind(base, 0) == 0) {
-            return QString::fromStdWString(L"%LOCALAPPDATA%" + path.substr(base.size()));
-        }
-    }
-    return QString::fromStdWString(path);
-}
-
 } // namespace
 
-MainWindow::MainWindow(const std::string& dataDir, const std::string& dataWarning,
-                       const std::string& legacyVault, QWidget* parent)
-    : QMainWindow(parent) {
+MainWindow::MainWindow(const scanner::data_dir::Result& data,
+                       const std::filesystem::path& legacyVault, QWidget* parent)
+    : QMainWindow(parent), dataDir_(data.directory) {
     const QSettings settings;
     std::string pathError;
-    const auto vaultPath = scanner::account::Store::defaultPath(pathError);
+    const auto vaultPath = scanner::account::Store::pathForDataDir(data, pathError);
     if (pathError.empty()) {
         store_.emplace(vaultPath);
         if (!legacyVault.empty()) store_->setLegacyPath(legacyVault); // D-8 账号库迁移源
     }
-    transport_ = std::make_shared<scanner::net::WinHttpTransport>();
-    client_ = std::make_shared<scanner::mihoyo::Client>(*transport_, deviceId());
-    biliClient_ = std::make_shared<scanner::bilibili::Client>(*transport_);
-    {
-        // dispatch 缓存随数据目录（设计 §4.3）：删除程序文件夹即清空。
-        std::filesystem::path cacheFile;
-        if (!dataDir.empty()) {
-            cacheFile = scanner::data_dir::pathFromUtf8(dataDir) / L"channel_meta.json";
-        }
-        dispatchProvider_ = std::make_shared<scanner::bilibili::DispatchProvider>(
-            *biliClient_, cacheFile, biliDispatchOptions(settings));
-    }
-    dataDir_ = dataDir;
-    dataWarning_ = dataWarning;
-    legacyVault_ = legacyVault;
+    const auto clients = std::make_shared<LoginClients>(deviceId());
+    client_ = {clients, &clients->official};
+    biliClient_ = {clients, &clients->bili};
 
     buildUi();
     setupTray();
     loadAccounts();
+    if (!store_) {
+        addButton_->setEnabled(false);
+        accountEmpty_->setText(QStringLiteral("账号库不可用，已暂停写入。请查看扫码页的活动日志。"));
+    }
     applySettings();
     refreshAccounts();
     refreshScanPage();
 
-    if (!dataDir_.empty()) {
-        log(QStringLiteral("数据目录（设置/日志，随程序目录删除）：") +
-            displayPath(QString::fromStdString(dataDir_).toStdWString()));
-    }
-    if (!dataWarning_.empty()) {
-        log(QStringLiteral("数据目录提示：") + QString::fromStdString(dataWarning_));
+    if (data.source == scanner::data_dir::Source::AppDataFallback)
+        log(QStringLiteral("程序目录不可写，已改用本地应用数据目录。"));
+    if (data.source == scanner::data_dir::Source::EnvOverride)
+        log(QStringLiteral("已使用 BH3_DATA_DIR 指定的数据目录。"));
+    if (!data.warning.empty()) {
+        log(QStringLiteral("数据目录提示：") + QString::fromStdString(data.warning));
     }
     if (!pathError.empty()) {
         log(QStringLiteral("无法定位账号库目录：") + QString::fromStdString(pathError));
-    } else {
-        // The vault path in the log makes "账号重启后丢失" diagnosable at a glance;
-        // 整改 #2：日志不再记录含 Windows 用户名的完整路径，用占位形式展示。
-        log(QStringLiteral("账号库：") + displayPath(vaultPath.wstring()));
     }
     log(QStringLiteral("Bh3_Scanner 已启动"));
     if (settings.value(QStringLiteral("scan/auto_start"), false).toBool()) {
         if (currentAccount()) {
-            QTimer::singleShot(400, this, &MainWindow::startScan);
+            QTimer::singleShot(400, this, [this, generation = session_.snapshot().generation] {
+                if (session_.snapshot().generation == generation && autoStartBox_->isChecked())
+                    startScan();
+            });
         } else {
             // A silent no-op is the worst outcome for the unattended flow: the
             // user believes the program will scan, but no account exists yet.
@@ -285,7 +269,7 @@ void MainWindow::buildUi() {
     connect(nav_, &QButtonGroup::idClicked, this, &MainWindow::setPage);
 
     side->addStretch();
-    auto* version = new QLabel(QStringLiteral("v0.5.1 · GPL-3.0"), sidebar);
+    auto* version = new QLabel(QStringLiteral("v%1 · GPL-3.0").arg(qApp->applicationVersion()), sidebar);
     version->setObjectName(QStringLiteral("Muted"));
     side->addWidget(version);
     layout->addWidget(sidebar);
@@ -514,7 +498,7 @@ QWidget* MainWindow::buildSettingsPage() {
     title->setObjectName(QStringLiteral("PageTitle"));
     layout->addWidget(title);
     auto* subtitle =
-        new QLabel(QStringLiteral("扫描行为与数据位置。更改会在下一次开始扫描时生效。"), content);
+        new QLabel(QStringLiteral("管理扫描行为、B服登录数据和本地文件，查看项目信息。"), content);
     subtitle->setObjectName(QStringLiteral("PageSub"));
     layout->addWidget(subtitle);
 
@@ -562,8 +546,9 @@ QWidget* MainWindow::buildSettingsPage() {
     autoConfirmDelay_->setSuffix(QStringLiteral(" 秒"));
     autoConfirmDelay_->setValue(
         settings.value(QStringLiteral("scan/auto_confirm_delay"), 5).toInt());
-    connect(autoConfirmDelay_, &QSpinBox::valueChanged, this, [](int seconds) {
+    connect(autoConfirmDelay_, &QSpinBox::valueChanged, this, [this](int seconds) {
         QSettings().setValue(QStringLiteral("scan/auto_confirm_delay"), seconds);
+        syncAutoConfirmPolicy();
     });
     confirmDelayRow->addWidget(autoConfirmDelay_);
     confirmDelayRow->addStretch();
@@ -692,8 +677,7 @@ QWidget* MainWindow::buildSettingsPage() {
         settings.value(QStringLiteral("bilibili/community_api"), true).toBool());
     biliLayout->addWidget(biliCommunityBox_);
     auto* biliHint = new QLabel(
-        QStringLiteral("关闭后，仅当本地缓存或下方手动填写可用时才能登录 B 服（缓存位于数据目录，"
-                       "删除程序文件夹即清空）。"),
+        QStringLiteral("关闭后，B服登录需要有效的本地缓存、手动填写的版本与 oa_token，或完整的 dispatch。"),
         biliCard);
     biliHint->setObjectName(QStringLiteral("Muted"));
     biliHint->setWordWrap(true);
@@ -731,7 +715,7 @@ QWidget* MainWindow::buildSettingsPage() {
     dispatchRow->addWidget(new QLabel(QStringLiteral("dispatch"), biliManualPane));
     biliDispatchEdit_ = new QLineEdit(biliManualPane);
     biliDispatchEdit_->setPlaceholderText(
-        QStringLiteral("可选：直接粘贴 dispatch 原文（最高优先，完全离线）"));
+        QStringLiteral("可选：直接粘贴 dispatch 原文，跳过版本和分发查询"));
     biliDispatchEdit_->setText(
         settings.value(QStringLiteral("bilibili/dispatch")).toString());
     dispatchRow->addWidget(biliDispatchEdit_);
@@ -751,8 +735,6 @@ QWidget* MainWindow::buildSettingsPage() {
                           biliOaTokenEdit_->text().trimmed());
         settings.setValue(QStringLiteral("bilibili/dispatch"),
                           biliDispatchEdit_->text().trimmed());
-        // 立即生效：下次登录直接用新配置（缓存命中时不会重新拉取）。
-        if (dispatchProvider_) dispatchProvider_->setOptions(biliDispatchOptions(settings));
     };
     connect(biliCommunityBox_, &QCheckBox::toggled, this, [this, saveBiliSettings](bool) {
         saveBiliSettings();
@@ -801,17 +783,49 @@ QWidget* MainWindow::buildSettingsPage() {
     dataDirLabel->setText(
         dataDir_.empty()
             ? QStringLiteral("数据目录：不可用（设置将退回默认位置）")
-            : QStringLiteral("数据目录（删除程序文件夹即删除全部数据）：%1")
+            : QStringLiteral("数据目录：%1")
                   .arg(QString::fromStdString(dataDir_)));
     dataLayout->addWidget(dataDirLabel);
 
-    auto* about = new QLabel(
-        QStringLiteral("Bh3_Scanner v0.5.1 · GPL-3.0\n"
-                       "登录协议由账号凭据直接完成；程序不会记录密码、令牌或完整二维码。\n"
-                       "支持官服（米游社扫码）与 B服（B 站账号）两类账号。"),
-        page);
-    about->setObjectName(QStringLiteral("Muted"));
-    about->setWordWrap(true);
+    auto* about = new QFrame(content);
+    about->setObjectName(QStringLiteral("Card"));
+    auto* aboutLayout = new QVBoxLayout(about);
+    aboutLayout->setContentsMargins(20, 18, 20, 18);
+    aboutLayout->setSpacing(8);
+    auto* aboutTitle = new QLabel(QStringLiteral("关于"), about);
+    aboutTitle->setObjectName(QStringLiteral("CardTitle"));
+    aboutLayout->addWidget(aboutTitle);
+    auto* identity = new QHBoxLayout();
+    auto* logo = new QLabel(about);
+    logo->setPixmap(app::drawAppIcon(40));
+    identity->addWidget(logo);
+    identity->addSpacing(4);
+    auto* name = new QLabel(QStringLiteral("Bh3_Scanner"), about);
+    name->setObjectName(QStringLiteral("AccountName"));
+    identity->addWidget(name);
+    auto* version = new QLabel(QStringLiteral("v%1").arg(qApp->applicationVersion()), about);
+    version->setObjectName(QStringLiteral("Chip"));
+    identity->addWidget(version, 0, Qt::AlignVCenter);
+    identity->addStretch();
+    const QUrl repository(QStringLiteral("https://github.com/CoffeeRong/Bh3_Scanner"));
+    auto* link = new QPushButton(QStringLiteral("GitHub · %1").arg(repository.path().mid(1)), about);
+    link->setObjectName(QStringLiteral("Link"));
+    link->setCursor(Qt::PointingHandCursor);
+    link->setToolTip(repository.toString());
+    connect(link, &QPushButton::clicked, about, [about, repository] {
+        if (!QDesktopServices::openUrl(repository)) {
+            QMessageBox::information(about, QStringLiteral("打开项目仓库"),
+                QStringLiteral("无法打开默认浏览器，请复制以下地址访问：\n%1").arg(repository.toString()));
+        }
+    });
+    identity->addWidget(link);
+    aboutLayout->addLayout(identity);
+    auto* description = new QLabel(
+        QStringLiteral("支持官服（米游社扫码）和 B服（B 站账号）。按 GPL-3.0 许可证开源。\n"
+                       "活动日志不记录密码、令牌或完整二维码。"), about);
+    description->setObjectName(QStringLiteral("Muted"));
+    description->setWordWrap(true);
+    aboutLayout->addWidget(description);
     layout->addWidget(about);
     layout->addStretch();
     return page;
@@ -819,7 +833,6 @@ QWidget* MainWindow::buildSettingsPage() {
 
 void MainWindow::applySettings() {
     const QSettings settings;
-    if (dispatchProvider_) dispatchProvider_->setOptions(biliDispatchOptions(settings));
     {
         const QSignalBlocker b1(autoStartBox_);
         const QSignalBlocker b2(autoDetectSettingBox_);
@@ -850,10 +863,7 @@ void MainWindow::applySettings() {
 
     // The policy clamps the stored values, so a hand-edited ini cannot widen the
     // countdown or the per-session budget.
-    scanner::AutoConfirmSettings confirmSettings;
-    confirmSettings.enabled = autoConfirmBox_->isChecked();
-    confirmSettings.delayMs = autoConfirmDelay_->value() * 1000;
-    autoConfirm_.configure(confirmSettings);
+    syncAutoConfirmPolicy();
 
     {
         const QSignalBlocker b(autoDetectBox_);
@@ -998,27 +1008,27 @@ const scanner::account::Account* MainWindow::currentAccount() const {
 
 void MainWindow::loadAccounts() {
     if (!store_) return;
-    const auto result = store_->load();
-    if (!result.legacyCleanup.empty()) {
-        // 整改可见性：清退失败不静默——原因与建议直接进活动日志。
-        log(QStringLiteral("数据目录迁移：") + QString::fromStdString(result.legacyCleanup));
-    }
-    if (result.missing) {
-        accounts_.clear();
-    } else if (result.damaged) {
+    auto result = store_->load();
+    if (result.damaged) {
         const auto moved = store_->quarantine();
         QString detail = QString::fromStdString(result.error);
         if (!moved.empty()) {
             detail += QStringLiteral("；已备份为 ") +
                       QString::fromStdString(moved.filename().string());
+        } else {
+            store_.reset(); // 无法隔离时，禁止覆盖尚未成功读取的文件。
         }
         log(QStringLiteral("账号库无法读取：") + detail);
         accounts_.clear();
     } else if (!result.ok) {
         log(QStringLiteral("读取账号库失败：") + QString::fromStdString(result.error));
+        store_.reset();
         accounts_.clear();
     } else {
-        accounts_ = result.accounts;
+        accounts_ = std::move(result.accounts);
+        if (!result.legacyCleanup.empty()) {
+            log(QStringLiteral("数据目录迁移：") + QString::fromStdString(result.legacyCleanup));
+        }
     }
 
     currentId_ = QSettings().value(QStringLiteral("account/current")).toString().toStdString();
@@ -1027,21 +1037,16 @@ void MainWindow::loadAccounts() {
     }
 }
 
-bool MainWindow::saveAccounts() {
-    if (!store_) {
-        const QString message = QStringLiteral("账号库不可用，无法保存。账号重启后会丢失。");
-        log(message);
-        QMessageBox::warning(this, QStringLiteral("账号未保存"), message);
-        return false;
-    }
+bool MainWindow::saveAccounts(std::vector<scanner::account::Account> next) {
     std::string error;
-    if (!store_->save(accounts_, error)) {
-        const QString message = QStringLiteral("保存账号库失败：%1\n账号重启后会丢失，请检查磁盘/杀毒软件（路径见活动日志顶部）。")
+    if (!store_ || !store_->save(next, error)) {
+        const QString message = QStringLiteral("账号库未更新：%1\n请在设置页检查账号库位置和写入权限。")
                                     .arg(QString::fromStdString(error));
         log(message);
         QMessageBox::warning(this, QStringLiteral("账号未保存"), message);
         return false;
     }
+    accounts_ = std::move(next);
     return true;
 }
 
@@ -1118,13 +1123,23 @@ void MainWindow::refreshScanPage() {
     updateTray();
 }
 
-void MainWindow::startScan() {
-    // A degraded session keeps scanning all displays; flipping the checkbox or
-    // a manual stop returns to the normal follow-the-game behaviour.
-    beginScan(!autoDetectDegraded_ && autoDetectBox_->isChecked());
+void MainWindow::syncAutoConfirmPolicy() {
+    // Already armed countdowns keep the duration shown to the user.
+    scanner::AutoConfirmSettings settings;
+    settings.enabled = autoConfirmBox_->isChecked();
+    settings.delayMs = autoConfirmDelay_->value() * 1000;
+    autoConfirm_.configure(settings);
 }
 
-void MainWindow::beginScan(bool autoDetect, bool resetAutoConfirmBudget) {
+void MainWindow::startScan() {
+    if (scanning_ || shuttingDown_) return;
+    // Only a new scan resets the budget. Automatic resumes and the fallback
+    // to all displays share the original limit and failure state.
+    autoConfirm_.resetSession();
+    beginScan(autoDetectBox_->isChecked());
+}
+
+void MainWindow::beginScan(bool autoDetect) {
     if (scanning_ || shuttingDown_) return;
     if (!currentAccount()) {
         log(QStringLiteral("请先在账号页添加并选择一个账号。"));
@@ -1134,25 +1149,21 @@ void MainWindow::beginScan(bool autoDetect, bool resetAutoConfirmBudget) {
     scanner_.stop();
 
     scanner::capture::Options options;
-    options.modelDir = QCoreApplication::applicationDirPath().toStdString() + "/ScanModel";
+    options.modelDir = (QCoreApplication::applicationDirPath() + QStringLiteral("/ScanModel")).toStdWString();
     options.processNames = {processName()};
     options.autoDetect = autoDetect;
 
     const auto generation = session_.start(options.autoDetect, false);
     session_.accountReady(generation, true);
-    // A scan started by the user is a new auto-confirm budget. Resuming after a
-    // finished login is NOT: the per-session limit must keep counting across
-    // automatic resumes, or the limit can never be reached.
-    if (resetAutoConfirmBudget) autoConfirm_.resetSession();
     cancel_ = std::make_shared<std::atomic_bool>(false);
 
     QPointer<MainWindow> self(this);
     std::wstring error;
     const bool started = scanner_.start(
         options,
-        [self](const scanner::capture::Event& event) {
-            Async::instance().post([self, event] {
-                if (self) self->onScannerEvent(event);
+        [self, generation](const scanner::capture::Event& event) {
+            Async::instance().post([self, generation, event] {
+                if (self) self->onScannerEvent(generation, event);
             });
         },
         error);
@@ -1173,24 +1184,21 @@ void MainWindow::beginScan(bool autoDetect, bool resetAutoConfirmBudget) {
         // A game running elevated (admin) cannot be identified by name from a
         // normal process: OpenProcess is refused and window discovery finds
         // nothing, forever. Fall back to scanning all displays instead.
-        QTimer::singleShot(60000, this, [self] {
-            if (!self || !self->scanning_) return;
-            if (self->session_.snapshot().state != scanner::State::WaitingForGame) return;
-            self->log(QStringLiteral(
+        QTimer::singleShot(60000, this, [this, generation] {
+            const auto snap = session_.snapshot();
+            if (snap.generation != generation || snap.state != scanner::State::WaitingForGame) return;
+            log(QStringLiteral(
                 "60 秒未找到游戏窗口：游戏可能正以管理员权限运行（扫码器无权查询其进程），"
                 "已自动切换为扫描所有显示器。"));
-            self->stopScan();
-            self->autoDetectDegraded_ = true; // stopScan cleared it; set after
-            self->startScan();
+            resumeScanning(false);
         });
     }
 }
 
 void MainWindow::stopScan() {
-    if (autoConfirmTimer_) autoConfirmTimer_->stop();
-    autoConfirmLeftMs_ = 0;
-    pendingQr_.reset();
-    pendingAccount_.reset();
+    clearAutoConfirmCountdown();
+    autoConfirmRun_ = false;
+    autoExitPending_ = false;
     if (cancel_) cancel_->store(true);
     scanner_.stop();
     if (scanning_) {
@@ -1198,23 +1206,17 @@ void MainWindow::stopScan() {
         log(QStringLiteral("已停止扫描"));
     }
     scanning_ = false;
-    autoDetectDegraded_ = false; // a manual stop returns to the checked mode
     refreshScanPage();
 }
 
-void MainWindow::resumeScanning() {
+void MainWindow::resumeScanning(bool autoDetect) {
     if (shuttingDown_ || !scanning_) return;
     stopScan();
-    if (currentAccount()) {
-        // A resume keeps the auto-confirm budget: the per-session limit counts
-        // from the user's manual start, not from each finished login.
-        beginScan(!autoDetectDegraded_ && autoDetectBox_->isChecked(), false);
-    }
+    if (currentAccount()) beginScan(autoDetect);
 }
 
-void MainWindow::onScannerEvent(const scanner::capture::Event& event) {
-    if (!scanning_ || shuttingDown_) return;
-    const auto generation = session_.snapshot().generation;
+void MainWindow::onScannerEvent(std::uint64_t generation, const scanner::capture::Event& event) {
+    if (!scanning_ || shuttingDown_ || session_.snapshot().generation != generation) return;
     using Kind = scanner::capture::Event::Kind;
     switch (event.kind) {
         case Kind::GameWindow:
@@ -1240,6 +1242,10 @@ void MainWindow::onScannerEvent(const scanner::capture::Event& event) {
             log(QStringLiteral("采集失败：") + QString::fromStdWString(event.message));
             stopScan();
             break;
+    }
+    if (pendingQr_ && session_.snapshot().state != scanner::State::AutoConfirmPending) {
+        clearAutoConfirmCountdown();
+        log(QStringLiteral("游戏窗口已变化或采集中断，已取消自动登录。"));
     }
     refreshScanPage();
 }
@@ -1338,11 +1344,15 @@ void MainWindow::tickAutoConfirm() {
     refreshScanPage();
 }
 
-void MainWindow::cancelAutoConfirm() {
+void MainWindow::clearAutoConfirmCountdown() {
     if (autoConfirmTimer_) autoConfirmTimer_->stop();
     autoConfirmLeftMs_ = 0;
     pendingQr_.reset();
     pendingAccount_.reset();
+}
+
+void MainWindow::cancelAutoConfirm() {
+    clearAutoConfirmCountdown();
     const auto generation = session_.snapshot().generation;
     if (session_.snapshot().state == scanner::State::AutoConfirmPending) {
         session_.cancelPending(generation);
@@ -1352,20 +1362,12 @@ void MainWindow::cancelAutoConfirm() {
 }
 
 void MainWindow::fireAutoConfirm() {
-    if (autoConfirmTimer_) autoConfirmTimer_->stop();
-    autoConfirmLeftMs_ = 0;
-    if (shuttingDown_ || !scanning_ || !pendingQr_ || !pendingAccount_) {
-        pendingQr_.reset();
-        pendingAccount_.reset();
-        refreshScanPage();
-        return;
-    }
     const auto generation = session_.snapshot().generation;
     // The state machine is the authority: a lost target, a stop or a newer
     // session invalidates the countdown even though the timer fired.
-    if (!session_.autoConfirmDue(generation)) {
-        pendingQr_.reset();
-        pendingAccount_.reset();
+    if (shuttingDown_ || !scanning_ || !pendingQr_ || !pendingAccount_ ||
+        !session_.autoConfirmDue(generation)) {
+        clearAutoConfirmCountdown();
         refreshScanPage();
         return;
     }
@@ -1373,8 +1375,7 @@ void MainWindow::fireAutoConfirm() {
     autoConfirm_.onAutoConfirmRan();
     const auto qr = *pendingQr_;
     const auto account = *pendingAccount_;
-    pendingQr_.reset();
-    pendingAccount_.reset();
+    clearAutoConfirmCountdown();
     log(QStringLiteral("自动确认：正在登录「%1」。")
             .arg(QString::fromStdString(account.displayName())));
     refreshScanPage();
@@ -1451,25 +1452,29 @@ void MainWindow::runLogin(const scanner::QrPayload& qr,
     // 捕获 shared_ptr 副本而非裸指针：关窗后 worker 仍能用它们跑完（整改 #10）。
     auto client = client_;
     auto biliClient = biliClient_;
-    auto dispatchProvider = dispatchProvider_;
+    std::filesystem::path cache;
+    if (!dataDir_.empty()) cache = scanner::data_dir::pathFromUtf8(dataDir_) / L"channel_meta.json";
+    const auto options = biliDispatchOptions(QSettings());
     auto outcome = std::make_shared<scanner::flow::LoginResult>();
     QPointer<MainWindow> self(this);
 
     log(QStringLiteral("正在使用「%1」登录游戏…")
             .arg(QString::fromStdString(account.displayName())));
     Async::instance().run(
-        [client, biliClient, dispatchProvider, cancel, qr, account, outcome] {
-            scanner::flow::GameLogin login(*client, *biliClient, *dispatchProvider);
+        [client, biliClient, cache, options, cancel, qr, account, outcome] {
+            scanner::bilibili::DispatchProvider dispatch(*biliClient, cache, options);
+            scanner::flow::GameLogin login(*client, *biliClient, dispatch);
             *outcome = login.run(account, qr, *cancel);
         },
-        [self, outcome, generation] {
+        [self, outcome, generation, accountId = account.id] {
             if (!self) return;
-            self->finishLogin(generation, outcome->ok(),
+            self->finishLogin(generation, accountId, outcome->ok(),
                               QString::fromStdString(outcome->message));
         });
 }
 
-void MainWindow::finishLogin(std::uint64_t generation, bool ok, const QString& message) {
+void MainWindow::finishLogin(std::uint64_t generation, const std::string& accountId,
+                             bool ok, const QString& message) {
     if (shuttingDown_) return;
     if (session_.snapshot().generation != generation) return;
     // Read the setting at completion time, not at scan start: toggling it while
@@ -1490,12 +1495,13 @@ void MainWindow::finishLogin(std::uint64_t generation, bool ok, const QString& m
     }
     autoConfirmRun_ = false;
     if (ok) {
-        const int index = currentAccountIndex();
-        if (index >= 0) {
-            auto& account = accounts_[static_cast<std::size_t>(index)];
-            account.lastLoginAt = scanner::text::nowSeconds();
-            const QString name = QString::fromStdString(account.displayName());
-            saveAccounts();
+        auto next = accounts_;
+        const auto account = std::find_if(next.begin(), next.end(),
+            [&](const auto& candidate) { return candidate.id == accountId; });
+        if (account != next.end()) {
+            account->lastLoginAt = scanner::text::nowSeconds();
+            const QString name = QString::fromStdString(account->displayName());
+            saveAccounts(std::move(next));
             refreshAccounts();
             log(QStringLiteral("登录成功：%1").arg(name));
             notify(QStringLiteral("登录成功"), QStringLiteral("已在「%1」完成崩坏3登录。").arg(name));
@@ -1517,12 +1523,15 @@ void MainWindow::finishLogin(std::uint64_t generation, bool ok, const QString& m
         autoExitPending_ = true;
         log(QStringLiteral("登录成功，按设置将在 %1 秒后自动退出程序。")
                 .arg(scanner::kAutoExitDelayMs / 1000));
-        QTimer::singleShot(scanner::kAutoExitDelayMs, this, [this] {
-            if (!shuttingDown_) close();
+        QTimer::singleShot(scanner::kAutoExitDelayMs, this, [this, generation] {
+            if (!shuttingDown_ && session_.snapshot().generation == generation) close();
         });
         return;
     }
-    QTimer::singleShot(ok ? 600 : 1500, this, [this] { resumeScanning(); });
+    QTimer::singleShot(ok ? 600 : 1500, this, [this, generation] {
+        const auto snap = session_.snapshot();
+        if (snap.generation == generation) resumeScanning(snap.autoDetect);
+    });
 }
 
 void MainWindow::addAccount() {
@@ -1540,7 +1549,8 @@ void MainWindow::addAccount() {
     const auto account = sheet.account();
     if (!account) return;
 
-    for (auto& existing : accounts_) {
+    auto next = accounts_;
+    for (auto& existing : next) {
         if (existing.uid == account->uid && existing.channel == account->channel) {
             if (account->channel == scanner::account::Channel::Bilibili) {
                 existing.accessKey = account->accessKey;
@@ -1550,16 +1560,17 @@ void MainWindow::addAccount() {
                 existing.stoken = account->stoken;
             }
             if (!account->nickname.empty()) existing.nickname = account->nickname;
-            if (!saveAccounts()) return;
-            selectAccount(existing.id);
-            log(QStringLiteral("账号已更新：%1")
-                    .arg(QString::fromStdString(existing.displayName())));
+            const auto id = existing.id;
+            const auto name = QString::fromStdString(existing.displayName());
+            if (!saveAccounts(std::move(next))) return;
+            selectAccount(id);
+            log(QStringLiteral("账号已更新：%1").arg(name));
             return;
         }
     }
 
-    accounts_.push_back(*account);
-    if (!saveAccounts()) return;
+    next.push_back(*account);
+    if (!saveAccounts(std::move(next))) return;
     selectAccount(account->id);
     log(QStringLiteral("已添加账号：%1（%2·%3）")
             .arg(QString::fromStdString(account->displayName()),
@@ -1580,8 +1591,9 @@ void MainWindow::editNote() {
         log(QStringLiteral("备注过长，最多 120 个字符。"));
         return;
     }
-    account.note = note.trimmed().toStdString();
-    if (saveAccounts()) refreshAccounts();
+    auto next = accounts_;
+    next[static_cast<std::size_t>(row)].note = note.trimmed().toStdString();
+    if (saveAccounts(std::move(next))) refreshAccounts();
 }
 
 void MainWindow::removeAccount() {
@@ -1595,12 +1607,14 @@ void MainWindow::removeAccount() {
         QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
     if (answer != QMessageBox::Yes) return;
     if (scanning_) stopScan();
-    accounts_.erase(accounts_.begin() + row);
+    auto next = accounts_;
+    next.erase(next.begin() + row);
+    if (!saveAccounts(std::move(next))) return;
     if (currentAccountIndex() < 0) {
-        currentId_ = accounts_.empty() ? std::string() : accounts_.front().id;
+        selectAccount(accounts_.empty() ? std::string() : accounts_.front().id);
+    } else {
+        refreshAccounts();
     }
-    saveAccounts();
-    refreshAccounts();
     log(QStringLiteral("账号已移除。"));
 }
 

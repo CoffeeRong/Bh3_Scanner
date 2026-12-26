@@ -41,7 +41,7 @@ public:
     void accountReady(std::uint64_t g, bool ok) {
         if (!valid(g) || state_ != State::PreparingAccount) return;
         if (!ok) { state_ = State::Failed; return; }
-        selectInitialTarget();
+        selectTarget();
     }
     void setAutoDetect(bool enabled) {
         autoDetect_ = enabled;
@@ -53,6 +53,9 @@ public:
     }
     void gameAppeared(std::uint64_t g) {
         if (!valid(g)) return;
+        // The capture worker announces changes of HWND or monitor, including
+        // replacements without a preceding gameClosed event.
+        if (gameAvailable_) invalidateAutoConfirm(g);
         gameAvailable_ = true;
         if (autoDetect_ && (state_ == State::WaitingForGame || state_ == State::Capturing || state_ == State::Recovering)) {
             target_ = Target::GameWindow; state_ = State::Capturing;
@@ -61,13 +64,16 @@ public:
     void gameClosed(std::uint64_t g) {
         if (!valid(g)) return;
         gameAvailable_ = false;
+        invalidateAutoConfirm(g);
         if (autoDetect_ && target_ == Target::GameWindow &&
             (state_ == State::Capturing || state_ == State::Recovering)) {
             target_ = Target::None; state_ = State::WaitingForGame;
         }
     }
     void captureLost(std::uint64_t g) {
-        if (valid(g) && state_ == State::Capturing) state_ = State::Recovering;
+        if (!valid(g)) return;
+        invalidateAutoConfirm(g);
+        if (state_ == State::Capturing) state_ = State::Recovering;
     }
     void captureRecovered(std::uint64_t g) {
         if (valid(g) && state_ == State::Recovering) state_ = State::Capturing;
@@ -93,7 +99,7 @@ public:
     // prompt. The caller must have already obtained an Allow decision.
     void scanResult(std::uint64_t g, bool ok, bool autoConfirm = false) {
         if (!valid(g) || state_ != State::Scanning) return;
-        if (!ok) { activeTicket_.reset(); resumeAfterOperation(); return; }
+        if (!ok) { activeTicket_.reset(); selectTarget(); return; }
         state_ = autoConfirm ? State::AutoConfirmPending : State::ConfirmPending;
     }
     // True exactly once, when the caller should commit the automatic decision.
@@ -113,7 +119,7 @@ public:
             return false;
         if (state_ == State::AutoConfirmPending && activeTicket_) seen_.suppress(*activeTicket_);
         activeTicket_.reset();
-        resumeAfterOperation();
+        selectTarget();
         return true;
     }
     // `retireTicket` marks the ticket as spent (confirmed, or known expired) so
@@ -130,17 +136,16 @@ public:
     bool isSuppressed(const std::string& ticket) const { return seen_.isSuppressed(ticket); }
 private:
     bool valid(std::uint64_t g) const { return g == generation_ && state_ != State::Idle; }
-    void selectInitialTarget() {
-        if (autoDetect_ && !gameAvailable_) { target_ = Target::None; state_ = State::WaitingForGame; }
-        else { target_ = autoDetect_ ? Target::GameWindow : Target::Displays; state_ = State::Capturing; }
+    void invalidateAutoConfirm(std::uint64_t g) {
+        if (state_ == State::AutoConfirmPending) cancelPending(g);
     }
-    void resumeAfterOperation() {
-        if (autoDetect_ && target_ == Target::GameWindow && !gameAvailable_) {
-            target_ = Target::None; state_ = State::WaitingForGame;
-        } else if (!autoDetect_) { target_ = Target::Displays; state_ = State::Capturing; }
-        else if (gameAvailable_) { target_ = Target::GameWindow; state_ = State::Capturing; }
-        else if (target_ == Target::Displays) { state_ = State::Capturing; }
-        else { target_ = Target::None; state_ = State::WaitingForGame; }
+    void selectTarget() {
+        // When following is enabled mid-scan, retain the existing display
+        // capture until a game window is found.
+        if (!autoDetect_) target_ = Target::Displays;
+        else if (gameAvailable_) target_ = Target::GameWindow;
+        else if (target_ != Target::Displays) target_ = Target::None;
+        state_ = target_ == Target::None ? State::WaitingForGame : State::Capturing;
     }
     State state_ = State::Idle; Target target_ = Target::None;
     bool autoDetect_ = true, gameAvailable_ = false;

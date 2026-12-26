@@ -7,7 +7,6 @@
 #include <QJsonObject>
 #include <QTcpSocket>
 
-#include <functional>
 #include <memory>
 #include <utility>
 
@@ -168,8 +167,8 @@ void CaptchaServer::handleConnection() {
 
     // 每连接一个累积缓冲；HTTP 报文可能分片到达，收全前不处理。
     const auto buffer = std::make_shared<QByteArray>();
-    const auto process = std::make_shared<std::function<void()>>();
-    *process = [this, socket, buffer, process]() {
+    const auto process = [this, socket, buffer]() {
+        buffer->append(socket->readAll());
         if (finished_ || buffer->size() > kMaxRequestBytes) {
             socket->disconnectFromHost();
             return;
@@ -224,7 +223,7 @@ void CaptchaServer::handleConnection() {
         const QString validate = payload.value("validate").toString();
         const QString challenge = payload.value("challenge").toString();
         // 用户点关闭（X）：challenge 已作废，立即结束会话并通知调用方。
-        if (payload.value("cancelled").toBool() && !finished_) {
+        if (payload.value("cancelled").toBool() && challenge.toStdString() == challenge_) {
             finished_ = true;
             timer_.stop();
             server_.close();
@@ -254,12 +253,8 @@ void CaptchaServer::handleConnection() {
                           .replace("%3", ""));
         socket->disconnectFromHost();
     };
-    connect(socket, &QTcpSocket::readyRead, this, [socket, buffer, process] {
-        buffer->append(socket->readAll());
-        if (*process) (*process)();
-    });
-    buffer->append(socket->readAll());
-    if (*process) (*process)();
+    connect(socket, &QTcpSocket::readyRead, this, process);
+    process();
 }
 
 } // namespace scanner::bilibili

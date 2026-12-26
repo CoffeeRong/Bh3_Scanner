@@ -4,6 +4,7 @@
 // %LOCALAPPDATA% 旧库。
 #include "account/store.hpp"
 #include "account_vault.hpp"
+#include "data_dir.hpp"
 #include "test_temp.hpp"
 
 #include <QJsonArray>
@@ -11,6 +12,7 @@
 #include <QJsonObject>
 
 #include <cstdio>
+#include <cstdlib>
 #include <exception>
 #include <filesystem>
 #include <iostream>
@@ -264,6 +266,94 @@ int run() {
         CHECK(result.accounts[0].stoken == "s-legacy");
         CHECK(!std::filesystem::exists(legacy));
         CHECK(!std::filesystem::exists(legacyDir)); // 空目录一并清退
+    }
+
+    // 8. 已有便携库与旧库内容不同时，保留两个文件；同一文件的路径别名也不能删。
+    {
+        const auto path = scratch / L"portable.dat";
+        const auto legacy = scratch / L"independent.dat";
+        Store store(path);
+        std::string error;
+        CHECK(store.save({official("10004")}, error));
+        CHECK(Store(legacy).save({bilibili("90004")}, error));
+        store.setLegacyPath(legacy);
+        const auto current = store.load();
+        CHECK(current.ok && current.accounts.size() == 1 && current.accounts[0].uid == "10004");
+        const auto previous = Store(legacy).load();
+        CHECK(previous.ok && previous.accounts.size() == 1 && previous.accounts[0].uid == "90004");
+
+        store.setLegacyPath(scratch / L"." / L"portable.dat");
+        CHECK(store.load().ok);
+        CHECK(std::filesystem::exists(path));
+    }
+
+    // 9. 目标父目录不存在使复制失败，不能把失败伪装成首次启动的空库。
+    {
+        const auto legacy = scratch / L"copy-source.dat";
+        std::string error;
+        CHECK(Store(legacy).save({official()}, error));
+        Store store(scratch / L"missing-dir" / L"new.dat");
+        store.setLegacyPath(legacy);
+        const auto result = store.load();
+        CHECK(!result.ok && !result.missing && !result.damaged && !result.error.empty());
+        CHECK(std::filesystem::exists(legacy));
+    }
+
+    // 10. 复制成功但内容不可用时保留迁移源。高版本库不能按损坏隔离。
+    for (int schema : {2, 3}) {
+        const auto legacy = scratch / (L"legacy-v" + std::to_wstring(schema));
+        const auto path = scratch / (L"copied-v" + std::to_wstring(schema));
+        const QJsonObject root{{"schema", schema}, {"accounts", QJsonArray{false}}};
+        CHECK(saveEncrypted(legacy, toJsonBytes(root)));
+        Store store(path);
+        store.setLegacyPath(legacy);
+        const auto result = store.load();
+        CHECK(!result.ok && !result.missing && !result.error.empty());
+        CHECK(result.damaged == (schema == 2));
+        CHECK(std::filesystem::exists(legacy) && std::filesystem::exists(path));
+    }
+
+    // 11. 另一个进程占用文件不代表内容损坏。
+    {
+        const auto path = scratch / L"locked.dat";
+        Store store(path);
+        std::string error;
+        CHECK(store.save({official()}, error));
+        UniqueHandle lock(CreateFileW(path.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING,
+                                      FILE_ATTRIBUTE_NORMAL, nullptr));
+        CHECK(lock.valid());
+        const auto result = store.load();
+        CHECK(!result.ok && !result.damaged && !result.missing);
+        CHECK(lock.close() && store.load().ok);
+    }
+
+    // 12. 只修改当前测试进程环境。自检入口和桌面入口应选择同一目录。
+    {
+        const auto data = scratch / L"数据目录";
+        const auto legacy = scratch / L"兼容目录";
+        CHECK(_wputenv_s(L"BH3_VAULT_DIR", legacy.c_str()) == 0);
+        CHECK(_wputenv_s(L"BH3_DATA_DIR", data.c_str()) == 0);
+        data_dir::Options options;
+        options.envValue = test_support::utf8(data.wstring());
+        const auto selected = data_dir::resolve(options);
+        std::string error;
+        CHECK(Store::pathForDataDir(selected, error) == data / L"accounts.dat");
+        CHECK(Store::defaultPath(error) == data / L"accounts.dat");
+        CHECK(error.empty() && !std::filesystem::exists(legacy));
+
+        options.envValue = "relative";
+        options.exeDir = test_support::utf8(scratch.wstring());
+        const auto fallback = data_dir::resolve(options);
+        CHECK(fallback.source == data_dir::Source::ExeData);
+        CHECK(Store::pathForDataDir(fallback, error) == legacy / L"accounts.dat");
+        CHECK(error.empty());
+
+        CHECK(_wputenv_s(L"BH3_VAULT_DIR", L"//server/share") == 0);
+        CHECK(Store::pathForDataDir(fallback, error).empty() && !error.empty());
+        CHECK(_wputenv_s(L"BH3_VAULT_DIR", L"") == 0);
+        CHECK(Store::pathForDataDir(fallback, error) == scratch / L"data" / L"accounts.dat");
+        CHECK(error.empty());
+        CHECK(Store::pathForDataDir({}, error).empty() && !error.empty());
     }
 
     test_support::removeScratchDir(scratch);

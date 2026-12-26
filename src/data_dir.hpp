@@ -9,10 +9,9 @@
 //
 // 纯逻辑 + 探测注入：无 Qt；defaultProbe 是唯一触碰真实文件系统的路径，
 // 测试用注入探针做确定性单测（tests/data_dir_tests.cpp）。
-#include <algorithm>
-#include <cctype>
+#include <windows.h>
+
 #include <filesystem>
-#include <fstream>
 #include <functional>
 #include <string>
 
@@ -28,7 +27,7 @@ struct Options {
 
 struct Result {
     Source source = Source::None;
-    std::string directory;  // 选定目录（无尾分隔符）；Source::None 时为空
+    std::string directory;  // 选定目录（仅盘符根目录保留尾分隔符）；Source::None 时为空
     std::string warning;    // 非致命说明（如环境变量被忽略的原因），供日志展示
 };
 
@@ -39,21 +38,27 @@ inline std::filesystem::path pathFromUtf8(const std::string& value) {
     return std::filesystem::path(reinterpret_cast<const char8_t*>(value.c_str()));
 }
 
-inline std::string trimSeparators(const std::string& path) {
-    std::size_t end = path.size();
-    while (end > 0 && (path[end - 1] == '/' || path[end - 1] == '\\')) --end;
-    return path.substr(0, end);
-}
-
 // 预检（不做 I/O）：BH3_DATA_DIR 只接受盘符绝对路径；UNC（\\server）、
 // 设备路径（\\.\、\\??\）与相对路径一律拒绝（整改 §9.1 #4）。
 inline bool isValidOverride(const std::string& value) {
     if (value.size() < 3) return false;
-    if ((value[0] == '\\' && value[1] == '\\') || (value[0] == '/' && value[1] == '/'))
-        return false;
-    const bool drive = std::isalpha(static_cast<unsigned char>(value[0])) != 0 &&
-                       value[1] == ':' && (value[2] == '\\' || value[2] == '/');
-    return drive;
+    const char letter = value[0];
+    return ((letter >= 'A' && letter <= 'Z') || (letter >= 'a' && letter <= 'z')) &&
+           value[1] == ':' && (value[2] == '\\' || value[2] == '/');
+}
+
+inline std::string trimSeparators(const std::string& path) {
+    // D:\ 是盘符根目录，D: 是该盘的当前工作目录。
+    const std::size_t minimum = isValidOverride(path) ? 3 : 0;
+    std::size_t end = path.size();
+    while (end > minimum && (path[end - 1] == '/' || path[end - 1] == '\\')) --end;
+    return path.substr(0, end);
+}
+
+inline std::string childDirectory(const std::string& base, const char* name) {
+    std::string dir = trimSeparators(base);
+    if (!dir.empty() && dir.back() != '/' && dir.back() != '\\') dir += '/';
+    return dir + name;
 }
 
 // 默认探测：创建目录并写入/删除探针文件验证可写。
@@ -63,16 +68,15 @@ inline bool defaultProbe(const std::string& directory) {
     const auto dir = pathFromUtf8(directory);
     std::filesystem::create_directories(dir, ec);
     if (ec) return false;
-    const auto probe = dir / ".__data_probe";
-    {
-        std::ofstream file(probe, std::ios::binary | std::ios::trunc);
-        if (!file) return false;
-        file << 'p';
-        file.close();
-        if (!file) return false;
-    }
-    std::filesystem::remove(probe, ec);
-    return true;
+    // 只写入本次新建的文件，避免误删目录里原有的同名文件或其他进程的探针。
+    const auto probe = dir / (L".__data_probe-" + std::to_wstring(GetCurrentProcessId()) +
+                              L"-" + std::to_wstring(GetCurrentThreadId()));
+    const HANDLE file = CreateFileW(probe.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                                    FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    DWORD written = 0;
+    const bool success = WriteFile(file, "p", 1, &written, nullptr) && written == 1;
+    return CloseHandle(file) && success;
 }
 
 // 解析数据目录。probe 为空时使用 defaultProbe；三层全失败 → Source::None。
@@ -95,7 +99,7 @@ inline Result resolve(const Options& options, const Probe& probe = {}) {
     }
 
     if (!options.exeDir.empty()) {
-        const std::string dir = trimSeparators(options.exeDir) + "/data";
+        const std::string dir = childDirectory(options.exeDir, "data");
         if (writable(dir)) {
             result.source = Source::ExeData;
             result.directory = dir;
@@ -104,7 +108,7 @@ inline Result resolve(const Options& options, const Probe& probe = {}) {
     }
 
     if (!options.appDataBase.empty()) {
-        const std::string dir = trimSeparators(options.appDataBase) + "/Bh3_Scanner";
+        const std::string dir = childDirectory(options.appDataBase, "Bh3_Scanner");
         if (writable(dir)) {
             result.source = Source::AppDataFallback;
             result.directory = dir;

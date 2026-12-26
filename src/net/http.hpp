@@ -1,4 +1,5 @@
 #pragma once
+#include <atomic>
 #include <cstddef>
 #include <string>
 #include <utility>
@@ -53,6 +54,6 @@ private:
     // 吊销状态查询被网络阻断（ERROR_WINHTTP_SECURE_CERT_REV_FAILED）后置位：
     // 本进程内跳过吊销检查——它是尽力而为的增强，不该让核心登录不可用。
     // 证书链本身无效仍会在握手阶段失败。
-    bool revocationSkipped_ = false;
+    std::atomic_bool revocationSkipped_ = false;
 };
 } // namespace scanner::net

@@ -100,9 +100,6 @@ int main(int argc, char** argv) {
             R"({"challenge":"challenge-test","validate":"val-1","seccode":"val-1|jordan"})";
         const std::string response = roundTrip(port2, httpPostJson("/ret", payload));
         CHECK(response.find("200 OK") != std::string::npos);
-        QEventLoop loop;
-        QTimer::singleShot(50, &loop, [&] { loop.quit(); }); // 直接连接信号已同步发出
-        loop.exec();
         CHECK(gotResult);
         CHECK(gotValidate == "val-1");
         CHECK(gotChallenge == "challenge-test");
@@ -114,13 +111,13 @@ int main(int argc, char** argv) {
         gotResult = false;
         gotCancelled = false;
         CHECK(server.start("gt-test", "challenge-test", "user-1"));
+        const auto stale = httpPostJson("/ret", R"({"challenge":"previous","cancelled":true})");
+        CHECK(roundTrip(portOf(server.url()), stale).find("400 Bad Request") != std::string::npos);
+        CHECK(!gotCancelled);
         const std::string payload = R"({"challenge":"challenge-test","cancelled":true})";
         const std::string response =
             roundTrip(portOf(server.url()), httpPostJson("/ret", payload));
         CHECK(response.find("200 OK") != std::string::npos);
-        QEventLoop loop;
-        QTimer::singleShot(50, &loop, [&] { loop.quit(); });
-        loop.exec();
         CHECK(gotCancelled);
         CHECK(!gotResult);
         CHECK(!gotFailure);
@@ -144,12 +141,14 @@ int main(int argc, char** argv) {
     CHECK(server.start("gt-test", "challenge-test", "user-1"));
     {
         QEventLoop loop;
+        QObject::connect(&server, &scanner::bilibili::CaptchaServer::failed, &loop, &QEventLoop::quit);
         QTimer::singleShot(1000, &loop, [&] { loop.quit(); });
         loop.exec();
         CHECK(gotFailure && !gotResult);
     }
 
     // 6. 未知路径 → 404。
+    server.setTimeoutMs(3000);
     CHECK(server.start("gt-test", "challenge-test", "user-1"));
     {
         const std::string response =

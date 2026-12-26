@@ -22,7 +22,8 @@
 - **内嵌安全验证**：B服登录触发风控时，极验滑块直接嵌在对话框里（WebView2），不需要切换浏览器。
 - **自动跟随**：默认自动跟随游戏窗口扫描，窗口或显示器丢失后自动恢复。
 - **清晰反馈**：全程中文状态提示与活动日志，过期、被拒、断网、取消都有明确结果。
-- **数据可携带**：设置、日志、账号库与 B服版本缓存全部位于程序目录下的 `data\`，**删除程序文件夹即删除全部数据**。
+- **数据位置**：设置、活动日志、账号库与 B服版本缓存默认位于程序目录下的 `data\`。更新前请退出程序并备份该目录，解压到新文件夹后将原 `data\` 复制过去。
+- **关于**：在「设置」底部查看版本与许可证，点击「GitHub · CoffeeRong/Bh3_Scanner」打开[项目仓库](https://github.com/CoffeeRong/Bh3_Scanner)。
 
 ## 安全与隐私
 
@@ -31,11 +32,11 @@
 - 只接受崩坏3官方登录二维码，域名、字段、票据格式逐项校验，其余一律拒绝。
 - 账号库加密存储、原子写入，每次覆盖前保留一份 `.bak`；损坏时自动隔离而非覆盖。
 - 日志只含状态与脱敏信息，不记录凭据、二维码内容或完整用户路径。
-- 需要在 `%LOCALAPPDATA%` 之外另存账号库时，可设环境变量 `BH3_DATA_DIR`（绝对路径，拒绝 UNC/设备路径）。
+- 可以用 `BH3_DATA_DIR` 指定可写的盘符绝对路径，拒绝 UNC 和设备路径。程序目录不可写时会尝试 `%LOCALAPPDATA%\Bh3_Scanner`。自定义目录和旧版 `BH3_VAULT_DIR` 用户请在「设置 → 数据」核对实际位置。
 
 ## 已知限制
 
-- **B服登录依赖社区维护的版本数据**：崩坏3 官方没有公开的版本号接口，程序默认从社区数据源取「当前版本 + 登录分发信息」（可在设置页关闭）。游戏大版本更新后若社区数据源未跟上，B服登录会明确报错；此时可在设置页手动填写版本 / `oa_token`，或直接粘贴 `dispatch` 完全离线登录。
+- **B服版本数据**默认由社区数据源提供。可在设置中关闭社区源，使用有效缓存、手动填写游戏版本和 `oa_token`，或直接粘贴 `dispatch` 跳过分发查询。登录本身仍需联网。
 - **B服协议登录存在被风控的可能**：这与手机 App 登录路径不同，若失败请改用手动导入 `access_key`。
 - 自动确认不区分渠道：失败一次即在本会话内自动停用（交回手动确认）。
 - 自动退出只在登录成功后触发，失败或取消不会退出；自动确认仍要求二维码位于游戏窗口内，窗口无法识别时不会自动登录，也就不会自动退出。
@@ -54,7 +55,7 @@ cmake -S . -B build -A x64 `
   "-DCMAKE_TOOLCHAIN_FILE=$HOME/vcpkg/scripts/buildsystems/vcpkg.cmake" `
   -DVCPKG_TARGET_TRIPLET=x64-windows -DBUILD_DESKTOP_APP=ON
 cmake --build build --config Release
-ctest --test-dir build -C Release --output-on-failure   # 26 项测试
+ctest --test-dir build -C Release --output-on-failure   # 默认 25 项，启用 BUILD_QR_DIAGNOSTIC 后 27 项
 .\package-release.ps1                                    # 生成发布 zip
 ```
 

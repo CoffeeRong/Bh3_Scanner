@@ -120,17 +120,14 @@ WinHttpTransport::~WinHttpTransport() {
 
 Response WinHttpTransport::send(const Request& request) {
     unsigned long win32Code = 0;
-    Response response = sendImpl(request, !revocationSkipped_, win32Code);
+    const bool checkRevocation = !revocationSkipped_.load();
+    Response response = sendImpl(request, checkRevocation, win32Code);
     // 吊销状态查询被阻断（CRL/OCSP 不可达）时降级：它只是增强项，不该让登录失败。
     // 仅对"吊销检查失败"这一专门错误码降级；证书链无效仍会失败（安全边界不放宽）。
-    if (win32Code == ERROR_WINHTTP_SECURE_CERT_REV_FAILED && !revocationSkipped_) {
+    if (win32Code == ERROR_WINHTTP_SECURE_CERT_REV_FAILED && checkRevocation) {
         revocationSkipped_ = true;
         win32Code = 0;
         response = sendImpl(request, false, win32Code);
-        if (response.error.empty()) {
-            // 成功降级：错误文案里说明一次，便于日志定位（不影响结果）。
-            response.error.clear();
-        }
     }
     return response;
 }

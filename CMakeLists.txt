@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(Bh3_Scanner LANGUAGES CXX)
+project(Bh3_Scanner VERSION 0.5.2 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -64,6 +64,18 @@ endif()
 
 enable_testing()
 
+function(register_bh3_test name target)
+  # Several tests drive state transitions inside assert(). Keep them live in Release.
+  if(MSVC)
+    # /UNDEBUG conflicts with the toolchain's /DNDEBUG (D9025). Undefine it
+    # before the first header, without changing the production build flags.
+    target_compile_options(${target} PRIVATE "/FI${CMAKE_CURRENT_SOURCE_DIR}/tests/enable_assertions.hpp")
+  else()
+    target_compile_options(${target} PRIVATE -UNDEBUG)
+  endif()
+  add_test(NAME ${name} COMMAND ${target})
+endfunction()
+
 function(bh3_test name)
   add_executable(${name} tests/${name}.cpp)
   target_include_directories(${name} PRIVATE src)
@@ -71,7 +83,7 @@ function(bh3_test name)
   # Sources are UTF-8 and may contain Chinese literals (user-facing wording),
   # so the compiler must not guess the system code page.
   target_compile_options(${name} PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)
-  add_test(NAME ${name} COMMAND ${name})
+  register_bh3_test(${name} ${name})
 endfunction()
 
 bh3_test(core_tests)
@@ -91,72 +103,21 @@ bh3_test(auto_exit_tests)
 bh3_test(bilibili_sign_tests)
 target_link_libraries(bilibili_sign_tests PRIVATE bcrypt)
 
-add_executable(protocol_tests tests/protocol_tests.cpp)
-target_link_libraries(protocol_tests PRIVATE scanner_core)
-target_compile_definitions(protocol_tests PRIVATE ${BH3_WIN_DEFS})
-target_compile_options(protocol_tests PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)
-add_test(NAME protocol_tests COMMAND protocol_tests)
-
-add_executable(bilibili_protocol_tests tests/bilibili_protocol_tests.cpp)
-target_link_libraries(bilibili_protocol_tests PRIVATE scanner_core)
-target_compile_definitions(bilibili_protocol_tests PRIVATE ${BH3_WIN_DEFS})
-target_compile_options(bilibili_protocol_tests PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)
-add_test(NAME bilibili_protocol_tests COMMAND bilibili_protocol_tests)
-
-add_executable(bilibili_rsa_tests tests/bilibili_rsa_tests.cpp)
-target_link_libraries(bilibili_rsa_tests PRIVATE scanner_core)
-target_compile_definitions(bilibili_rsa_tests PRIVATE ${BH3_WIN_DEFS})
-target_compile_options(bilibili_rsa_tests PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)
-add_test(NAME bilibili_rsa_tests COMMAND bilibili_rsa_tests)
-
-add_executable(bilibili_login_tests tests/bilibili_login_tests.cpp)
-target_link_libraries(bilibili_login_tests PRIVATE scanner_core)
-target_compile_definitions(bilibili_login_tests PRIVATE ${BH3_WIN_DEFS})
-target_compile_options(bilibili_login_tests PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)
-add_test(NAME bilibili_login_tests COMMAND bilibili_login_tests)
-
-add_executable(captcha_server_tests tests/captcha_server_tests.cpp)
-target_link_libraries(captcha_server_tests PRIVATE scanner_core)
-target_compile_definitions(captcha_server_tests PRIVATE ${BH3_WIN_DEFS})
-target_compile_options(captcha_server_tests PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)
-add_test(NAME captcha_server_tests COMMAND captcha_server_tests)
-
-add_executable(dispatch_tests tests/dispatch_tests.cpp)
-target_link_libraries(dispatch_tests PRIVATE scanner_core)
-target_compile_definitions(dispatch_tests PRIVATE ${BH3_WIN_DEFS})
-target_compile_options(dispatch_tests PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)
-add_test(NAME dispatch_tests COMMAND dispatch_tests)
-
-add_executable(bili_login_flow_tests tests/bili_login_flow_tests.cpp)
-target_link_libraries(bili_login_flow_tests PRIVATE scanner_core)
-target_compile_definitions(bili_login_flow_tests PRIVATE ${BH3_WIN_DEFS})
-target_compile_options(bili_login_flow_tests PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)
-add_test(NAME bili_login_flow_tests COMMAND bili_login_flow_tests)
+foreach(name IN ITEMS protocol_tests bilibili_protocol_tests bilibili_rsa_tests
+                      bilibili_login_tests captcha_server_tests dispatch_tests bili_login_flow_tests)
+  bh3_test(${name})
+  target_link_libraries(${name} PRIVATE scanner_core)
+endforeach()
 
 if(WIN32)
-  add_executable(dpapi_tests tests/dpapi_tests.cpp)
-  target_include_directories(dpapi_tests PRIVATE src)
-  target_compile_definitions(dpapi_tests PRIVATE ${BH3_WIN_DEFS})
+  bh3_test(dpapi_tests)
   target_link_libraries(dpapi_tests PRIVATE crypt32)
-  add_test(NAME dpapi_tests COMMAND dpapi_tests)
-
-  add_executable(vault_tests tests/vault_tests.cpp)
-  target_include_directories(vault_tests PRIVATE src)
-  target_compile_definitions(vault_tests PRIVATE ${BH3_WIN_DEFS})
+  bh3_test(vault_tests)
   target_link_libraries(vault_tests PRIVATE crypt32 bcrypt)
-  add_test(NAME vault_tests COMMAND vault_tests)
-
-  add_executable(store_tests tests/store_tests.cpp)
+  bh3_test(store_tests)
   target_link_libraries(store_tests PRIVATE scanner_core)
-  target_compile_definitions(store_tests PRIVATE ${BH3_WIN_DEFS})
-  target_compile_options(store_tests PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)
-  add_test(NAME store_tests COMMAND store_tests)
-
-add_executable(add_account_bili_tests tests/add_account_bili_tests.cpp)
-target_link_libraries(add_account_bili_tests PRIVATE scanner_core)
-target_compile_definitions(add_account_bili_tests PRIVATE ${BH3_WIN_DEFS})
-target_compile_options(add_account_bili_tests PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)
-add_test(NAME add_account_bili_tests COMMAND add_account_bili_tests)
+  bh3_test(add_account_bili_tests)
+  target_link_libraries(add_account_bili_tests PRIVATE scanner_core)
 
   add_executable(capture_test tools/capture_test.cpp)
   target_compile_definitions(capture_test PRIVATE ${BH3_WIN_DEFS})
@@ -245,7 +206,7 @@ if(WIN32 AND BUILD_QR_DIAGNOSTIC)
   add_custom_command(TARGET qr_test POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_SOURCE_DIR}/ScanModel" "$<TARGET_FILE_DIR:qr_test>/ScanModel"
     COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_SOURCE_DIR}/fixtures" "$<TARGET_FILE_DIR:qr_test>/fixtures")
-  add_test(NAME qr_self_test COMMAND qr_test)
+  register_bh3_test(qr_self_test qr_test)
 
   add_executable(live_scan_test tools/live_scan_test.cpp)
   target_compile_definitions(live_scan_test PRIVATE ${BH3_WIN_DEFS})
@@ -269,13 +230,12 @@ if(WIN32 AND BUILD_QR_DIAGNOSTIC)
   add_custom_command(TARGET vision_tests POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_SOURCE_DIR}/ScanModel" "$<TARGET_FILE_DIR:vision_tests>/ScanModel"
     COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_SOURCE_DIR}/fixtures" "$<TARGET_FILE_DIR:vision_tests>/fixtures")
-  add_test(NAME vision_tests COMMAND vision_tests)
+  register_bh3_test(vision_tests vision_tests)
 endif()
 
 if(WIN32 AND (BUILD_DESKTOP_APP OR BUILD_DESKTOP_DIAGNOSTIC))
   find_package(Qt6 CONFIG REQUIRED COMPONENTS Widgets)
-  qt_add_executable(Bh3_Scanner WIN32
-    app/main.cpp
+  add_library(scanner_ui STATIC
     app/main_window.cpp
     app/main_window.hpp
     app/add_account_sheet.cpp
@@ -291,9 +251,17 @@ if(WIN32 AND (BUILD_DESKTOP_APP OR BUILD_DESKTOP_DIAGNOSTIC))
     app/qr_image.cpp
     app/qr_image.hpp
     app/style.hpp
-    app/appicon.rc
   )
-  target_link_libraries(Bh3_Scanner PRIVATE scanner_capture Qt6::Widgets Qt6::Network ${OpenCV_LIBS} advapi32)
+  target_include_directories(scanner_ui PUBLIC app)
+  target_link_libraries(scanner_ui PUBLIC scanner_capture Qt6::Widgets)
+
+  qt_add_executable(Bh3_Scanner WIN32 app/main.cpp app/appicon.rc)
+  target_link_libraries(Bh3_Scanner PRIVATE scanner_ui advapi32)
+  target_compile_definitions(Bh3_Scanner PRIVATE
+    BH3_VERSION="${PROJECT_VERSION}"
+    BH3_VERSION_MAJOR=${PROJECT_VERSION_MAJOR}
+    BH3_VERSION_MINOR=${PROJECT_VERSION_MINOR}
+    BH3_VERSION_PATCH=${PROJECT_VERSION_PATCH})
   # 诊断钩子（--screenshot/--page）只在诊断构建编译（整改 §9.1 #5）。
   if(BUILD_QR_DIAGNOSTIC)
     target_compile_definitions(Bh3_Scanner PRIVATE BH3_DIAGNOSTIC_HOOKS=1)
@@ -306,17 +274,18 @@ if(WIN32 AND (BUILD_DESKTOP_APP OR BUILD_DESKTOP_DIAGNOSTIC))
   find_library(BH3_WEBVIEW2_LOADER_LIB NAMES WebView2Loader.dll WebView2Loader)
   if(BH3_WEBVIEW2_INCLUDE_DIR AND BH3_WEBVIEW2_LOADER_LIB)
     message(STATUS "WebView2 found: embedded captcha window enabled")
-    target_compile_definitions(Bh3_Scanner PRIVATE BH3_HAS_WEBVIEW2=1)
-    target_include_directories(Bh3_Scanner PRIVATE ${BH3_WEBVIEW2_INCLUDE_DIR})
-    target_link_libraries(Bh3_Scanner PRIVATE ${BH3_WEBVIEW2_LOADER_LIB})
+    target_compile_definitions(scanner_ui PRIVATE BH3_HAS_WEBVIEW2=1)
+    target_include_directories(scanner_ui PRIVATE ${BH3_WEBVIEW2_INCLUDE_DIR})
+    target_link_libraries(scanner_ui PRIVATE ${BH3_WEBVIEW2_LOADER_LIB})
   else()
     message(STATUS "WebView2 not found: captcha falls back to external browser")
   endif()
-  target_compile_definitions(Bh3_Scanner PRIVATE ${BH3_WIN_DEFS})
-  target_compile_options(Bh3_Scanner PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)
-  # appicon.rc references "appicon.ico" relatively; give the resource compiler
-  # the app directory so the reference resolves for any build directory.
-  target_include_directories(Bh3_Scanner PRIVATE ${CMAKE_SOURCE_DIR}/app)
+  bh3_test(settings_tests)
+  target_link_libraries(settings_tests PRIVATE scanner_ui)
+  target_compile_definitions(settings_tests PRIVATE BH3_VERSION="${PROJECT_VERSION}")
+  file(TO_CMAKE_PATH "$ENV{WINDIR}/Fonts" bh3_windows_fonts)
+  set_tests_properties(settings_tests PROPERTIES TIMEOUT 30 ENVIRONMENT
+    "QT_QPA_PLATFORM=offscreen;QT_QPA_FONTDIR=${bh3_windows_fonts};QT_QPA_PLATFORM_PLUGIN_PATH=${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/$<$<CONFIG:Debug>:debug/>Qt6/plugins/platforms")
   add_custom_command(TARGET Bh3_Scanner POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_SOURCE_DIR}/ScanModel" "$<TARGET_FILE_DIR:Bh3_Scanner>/ScanModel"
     # Qt does not deploy its platform plugins for shared builds here; without one

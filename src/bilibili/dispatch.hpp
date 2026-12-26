@@ -31,10 +31,6 @@ public:
     // 供活动日志与设置页诊断。失败返回中文可行动文案。
     mihoyo::Result<std::string> resolve(std::int64_t now, std::string* source = nullptr);
 
-    const DispatchOptions& options() const { return options_; }
-    void setOptions(DispatchOptions options) { options_ = std::move(options); }
-    const std::filesystem::path& cachePath() const { return cacheFile_; }
-
 private:
     struct Cache {
         std::string version;
@@ -47,7 +43,7 @@ private:
 
     Client& client_;
     std::filesystem::path cacheFile_;
-    DispatchOptions options_;
+    const DispatchOptions options_;
 };
 
 } // namespace scanner::bilibili
